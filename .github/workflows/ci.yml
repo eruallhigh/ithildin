@@ -1,0 +1,52 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.23"
+
+      - name: Check formatting
+        run: |
+          UNFMT=$(gofmt -l .)
+          if [ -n "$UNFMT" ]; then
+            echo "Files need gofmt:"
+            echo "$UNFMT"
+            exit 1
+          fi
+
+      - name: Vet
+        run: go vet ./...
+
+      - name: Test (race + coverage)
+        run: go test -race -cover -count=1 ./...
+
+      - name: Build
+        run: make build
+
+      - name: Smoke test against synthetic fixture
+        run: |
+          ./bin/ithildin --dir testdata/synthetic validate
+          ./bin/ithildin --dir testdata/synthetic summary
+          ./bin/ithildin --dir testdata/synthetic spofs
+          ./bin/ithildin --dir testdata/synthetic query nas-1
+          ./bin/ithildin --dir testdata/synthetic show storage:nas-pool --direction out
+          set +e
+          ./bin/ithildin --dir testdata/synthetic drift
+          DRIFT_RC=$?
+          ./bin/ithildin --dir testdata/synthetic preflight reboot host:nas-1
+          PF_RC=$?
+          set -e
+          test "$DRIFT_RC" -eq 2
+          test "$PF_RC" -eq 3
+          ./bin/ithildin --dir testdata/synthetic export likec4 -o /tmp/smoke.c4
+          ./bin/ithildin --dir testdata/synthetic export html -o /tmp/smoke.html
+          ./bin/ithildin --dir testdata/synthetic export markdown -o /tmp/smoke.md

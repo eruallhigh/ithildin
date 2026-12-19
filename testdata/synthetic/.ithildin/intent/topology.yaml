@@ -1,0 +1,230 @@
+apiVersion: ithildin/v1
+entities:
+  - id: vip:ingress
+    kind: vip
+    name: "Ingress Floating VIP"
+    layer: edge
+    criticality: critical
+    addresses: ["198.51.100.10"]
+
+  - id: route:api
+    kind: route
+    name: "api.example.internal"
+    layer: edge
+    criticality: critical
+    addresses: ["https://api.example.internal"]
+
+  - id: host:hv-1
+    kind: host
+    name: "Hypervisor 1"
+    layer: compute
+    criticality: high
+    addresses: ["10.10.0.11"]
+    attributes:
+      cpu: "8c/16t"
+      ram_gib: 64
+
+  - id: host:hv-2
+    kind: host
+    name: "Hypervisor 2"
+    layer: compute
+    criticality: high
+    addresses: ["10.10.0.12"]
+    attributes:
+      cpu: "4c/4t"
+      ram_gib: 16
+
+  - id: host:dev-1
+    kind: host
+    name: "Workstation (QDevice)"
+    layer: compute
+    criticality: medium
+    addresses: ["10.10.0.25"]
+    description: "Dual-role workstation providing the 3rd quorum vote for the hypervisor cluster."
+
+  - id: host:nas-1
+    kind: host
+    name: "Storage Server"
+    layer: data
+    criticality: critical
+    addresses: ["10.10.0.20"]
+
+  - id: cluster:hv-cluster
+    kind: cluster
+    name: "Hypervisor Cluster"
+    layer: compute
+    criticality: high
+    quorum:
+      required: 2
+      total: 3
+
+  - id: cluster:k8s
+    kind: cluster
+    name: "Kubernetes Control Plane"
+    layer: platform
+    criticality: critical
+    quorum:
+      required: 2
+      total: 3
+
+  - id: compute:k8s-1
+    kind: compute
+    name: "k8s-node-1"
+    layer: compute
+    addresses: ["10.10.0.41"]
+    tags: ["ups-backed", "k8s-cp"]
+
+  - id: compute:k8s-2
+    kind: compute
+    name: "k8s-node-2"
+    layer: compute
+    addresses: ["10.10.0.42"]
+    tags: ["k8s-cp", "witness"]
+
+  - id: compute:k8s-3
+    kind: compute
+    name: "k8s-node-3"
+    layer: compute
+    addresses: ["10.10.0.43"]
+    tags: ["ups-backed", "k8s-cp"]
+
+  - id: storage:nas-pool
+    kind: storage
+    name: "RAIDZ2 Shared Pool"
+    layer: data
+    criticality: critical
+    attributes:
+      protocol: smb3
+
+  - id: db:pg-1
+    kind: database
+    name: "Postgres Primary"
+    layer: data
+    criticality: critical
+
+  - id: db:pg-2
+    kind: database
+    name: "Postgres Standby"
+    layer: data
+    criticality: critical
+
+  - id: wl:api
+    kind: workload
+    name: "API Service"
+    layer: platform
+    criticality: critical
+
+  - id: wl:legacy-app
+    kind: workload
+    name: "Single-Node Legacy App"
+    layer: platform
+    criticality: high
+
+  - id: code:api
+    kind: code_unit
+    name: "api-service"
+    layer: code
+    attributes:
+      path: "k8s/api.yaml"
+
+edges:
+  - from: host:hv-1
+    to: cluster:hv-cluster
+    kind: member_of
+  - from: host:hv-2
+    to: cluster:hv-cluster
+    kind: member_of
+  - from: host:dev-1
+    to: cluster:hv-cluster
+    kind: member_of
+
+  - from: host:hv-1
+    to: compute:k8s-1
+    kind: hosts
+  - from: host:hv-2
+    to: compute:k8s-2
+    kind: hosts
+  - from: host:nas-1
+    to: compute:k8s-3
+    kind: hosts
+  - from: host:nas-1
+    to: storage:nas-pool
+    kind: hosts
+
+  - from: compute:k8s-1
+    to: cluster:k8s
+    kind: member_of
+  - from: compute:k8s-2
+    to: cluster:k8s
+    kind: member_of
+  - from: compute:k8s-3
+    to: cluster:k8s
+    kind: member_of
+
+  - from: db:pg-1
+    to: compute:k8s-1
+    kind: runs_on
+  - from: db:pg-2
+    to: compute:k8s-3
+    kind: runs_on
+  - from: db:pg-1
+    to: db:pg-2
+    kind: replicates_to
+
+  - from: wl:api
+    to: compute:k8s-1
+    kind: runs_on
+  - from: wl:api
+    to: compute:k8s-3
+    kind: runs_on
+  - from: wl:api
+    to: db:pg-1
+    kind: depends_on
+  - from: wl:api
+    to: storage:nas-pool
+    kind: mounts
+  - from: wl:api
+    to: code:api
+    kind: defined_in
+
+  - from: wl:legacy-app
+    to: compute:k8s-1
+    kind: runs_on
+
+  - from: vip:ingress
+    to: wl:api
+    kind: routes_to
+  - from: route:api
+    to: vip:ingress
+    kind: routes_to
+
+runbooks:
+  - id: rb:node-maintenance
+    name: "Safe Node Drain & Failover"
+    description: "Verify standby database health and cluster quorum before draining."
+    commands:
+      - "ithildin impact compute:k8s-1 --action drain"
+      - "ithildin preflight drain compute:k8s-1"
+
+guardrails:
+  - id: gr:ups-node-drain
+    name: "Protect UPS-backed control plane nodes"
+    severity: block
+    applies_to:
+      tags: ["ups-backed"]
+    actions: [drain, reboot, shutdown]
+    message: "Ensure K8s quorum survives and Postgres peer is healthy before draining."
+    runbook_id: rb:node-maintenance
+    checks:
+      - type: cluster_quorum_survives
+        target: cluster:k8s
+      - type: peer_healthy
+        target: db:pg-1
+
+  - id: gr:nas-spof
+    name: "Protect primary storage server"
+    severity: block
+    applies_to:
+      entity_ids: ["host:nas-1"]
+    actions: [reboot, shutdown, delete]
+    message: "host:nas-1 hosts both shared storage and k8s-node-3; manual maintenance window required."

@@ -1,0 +1,23 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/mikel/ithildin/spec/v1/fragment.schema.json",
+  "title": "ithildin/v1 GraphFragment (External Collector Output)",
+  "type": "object",
+  "required": ["collector"],
+  "properties": {
+    "collector": { "type": "string", "minLength": 1 },
+    "collected_at": { "type": "string", "description": "RFC3339 timestamp" },
+    "entities": {
+      "type": "array",
+      "items": { "$ref": "schema.json#/$defs/entity" }
+    },
+    "edges": {
+      "type": "array",
+      "items": { "$ref": "schema.json#/$defs/edge" }
+    },
+    "warnings": {
+      "type": "array",
+      "items": { "type": "string" }
+    }
+  }
+}

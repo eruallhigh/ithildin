@@ -1,0 +1,151 @@
+# ithildin
+
+> **Cross-layer topology, drift detection, blast-radius analysis, and executable guardrails for humans and AI agents.**
+
+Named after the Elven star-moon inlay on the Doors of Durin that reveals hidden paths and boundaries when illuminated, **ithildin** sits in the narrow gap *between* static architecture-as-code tools ([LikeC4](https://likec4.dev)) and heavyweight DCIM/IPAM servers ([NetBox](https://netboxlabs.com)):
+
+- **Zero-daemon, Git-native:** Drops into any repository with a `.ithildin/` directory — no database, operator, or server required.
+- **Cross-layer seams:** Connects `route → VIP → workload → compute → hypervisor → storage → cluster quorum → code_unit → runbook` in one validated property graph (`ithildin/v1`).
+- **Drift & SPOF math:** Compares declared Git intent against live collector observations (`MISSING`, `UNMANAGED`, `CONFIG_DRIFT`, `DEGRADED`) and automatically finds single points of failure with quorum/HA awareness.
+- **Agent-native guardrails:** Ships a built-in JSON-RPC 2.0 **MCP server** (`ithildin mcp`) so AI coding agents can orient, trace paths, calculate blast radius, and run pre-flight safety checks before touching infrastructure.
+- **Complements LikeC4 instead of competing with it:** Exports valid `.c4` DSL (with `#critical`, `#spof`, and `#drifted` tags), Mermaid, Markdown, and JSON.
+
+---
+
+## Quickstart
+
+```bash
+# Build
+make build
+
+# Scaffold .ithildin/ in any repository
+./bin/ithildin init --name my-stack
+
+# Try the built-in generic synthetic example
+./bin/ithildin --dir testdata/synthetic validate
+./bin/ithildin --dir testdata/synthetic summary
+./bin/ithildin --dir testdata/synthetic drift
+./bin/ithildin --dir testdata/synthetic spofs
+./bin/ithildin --dir testdata/synthetic impact host:nas-1 --action reboot
+./bin/ithildin --dir testdata/synthetic preflight drain compute:k8s-1
+./bin/ithildin --dir testdata/synthetic preflight reboot host:nas-1
+```
+
+### Export to LikeC4, Interactive HTML, Mermaid, Markdown, or Agent Guide
+
+```bash
+./bin/ithildin --dir testdata/synthetic export likec4 -o model.c4
+# npx likec4 serve .   (LikeC4 takes the directory containing .c4 files)
+
+./bin/ithildin --dir testdata/synthetic export html -o topology.html
+./bin/ithildin --dir testdata/synthetic export mermaid
+./bin/ithildin --dir testdata/synthetic export markdown -o ARCHITECTURE.md
+./bin/ithildin --dir testdata/synthetic export agent-guide -o .ithildin/AGENT_GUIDE.md
+
+# Or run all configured publishers (and optional post_hook commands) in one step:
+./bin/ithildin publish
+```
+
+---
+
+## Built-In Collectors (Zero Config Plugins)
+
+| Collector `type` | Discovers | Target Options |
+|---|---|---|
+| `git-repo` | Go/Node/Python modules, Docker Compose services, K8s YAML manifests | `path` |
+| `kubernetes` | Nodes, voting/etcd quorum, Deployments/StatefulSets/DaemonSets/CronJobs, pod placement, CNPG PG clusters + replication, PVs, VIP leases | `cluster_name`, `context`, `kubeconfig`, `vip_lease`, `vip_id`, `namespaces` |
+| `proxmox` | PVE host, `pvecm` corosync quorum, VMs/LXCs, local ZFS pools (via read-only SSH) | `ssh`, `cluster_name`, `include_stopped` |
+| `libvirt` | KVM/QEMU VMs, vCPU/RAM/disks/MACs/autostart (local or SSH) | `ssh`, `host_id`, `include_stopped` |
+| `linux-host` | OS/kernel/CPU/RAM/IPs, ZFS pools, systemd unit health, mount checks (local or SSH) | `ssh`, `services`, `mounts`, `entity_id`, `entity_kind` |
+| `docker` | Running (or all) Docker containers, images, health, ports (local or SSH) | `ssh`, `parent_id`, `include_stopped` |
+
+### Drift Filtering (`.ithildin/config.yaml`)
+
+```yaml
+drift:
+  ignore_unmanaged_kinds: [code_unit]
+  ignore_unmanaged_prefixes: ["workload:kube-system/"]
+```
+
+---
+
+## Exit Codes (CI-Friendly)
+
+| Code | Meaning |
+|---|---|
+| `0` | Success / clean / preflight PASS or WARN |
+| `1` | Validation, config, or runtime error |
+| `2` | Drift detected (`ithildin drift`) |
+| `3` | Blocked by guardrail (`ithildin preflight`) |
+
+---
+
+## MCP Server Setup
+
+Point any MCP-compatible client (Antigravity, Claude Code, Cursor, Codex) at `ithildin mcp`:
+
+```json
+{
+  "mcpServers": {
+    "ithildin": {
+      "command": "ithildin",
+      "args": ["--dir", "/path/to/your/repo", "mcp"]
+    }
+  }
+}
+```
+
+### Exposed MCP Tools
+
+| Tool | Purpose |
+|---|---|
+| `ithildin_summary` | Token-efficient overview of topology, clusters, drift counts, and top SPOFs |
+| `ithildin_search` | Filter entities by kind, layer, tag, status, or substring/IP/domain |
+| `ithildin_get_entity` | Inspect an entity, N-hop neighbors, linked guardrails, and runbooks |
+| `ithildin_trace` | Shortest cross-layer paths between two entities |
+| `ithildin_impact` | Quorum- and HA-aware blast-radius simulation |
+| `ithildin_spofs` | Ranked automated single-point-of-failure analysis |
+| `ithildin_drift` | Declared-vs-observed drift report |
+| `ithildin_preflight` | Evaluate executable guardrails before modifying an entity |
+
+---
+
+## CLI Highlights
+
+- `ithildin query [search] [--kind ...] [--layer ...] [--tag ...]` — accepts positional search text (`ithildin query nas-1`) or `--search`.
+- `ithildin show <entity-id> [--depth N] [--direction both|out|in]` — prints description, tags, quorum, attributes, edges, guardrails, and runbooks. In `out` mode, follows downstream deps plus parent `hosts` edges without fanning out into unrelated sibling workloads.
+- `ithildin discover [--collector <name>]` — incremental single-collector updates preserve all other cached collector fragments in `.ithildin/state/observed.json`.
+- `ithildin preflight <action> <entity-id>` — supports canonical action aliases (`maintenance`/`maint` → `reboot`/`shutdown`/`drain`/`modify`, `restart`/`poweroff`/`halt`, `evacuate`/`cordon`, `destroy`/`rm`/`decommission`, `edit`/`update`/`upgrade`/`patch`). `warn`-severity guardrails are never silenced to `PASS` on `OUTAGE`/`CRITICAL` impact.
+- `ithildin mcp` — hot-reloads `.ithildin/intent/` and `observed.json` on every tool/resource call (no restart needed after editing intent or running `discover`).
+
+---
+
+## Writing a Collector Plugin
+
+Any executable named `ithildin-collector-<type>` in `.ithildin/plugins/` or `$PATH` is automatically discovered and invoked concurrently by `ithildin discover`:
+
+- **stdin:** `PluginRequest` JSON (`apiVersion`, `name`, `type`, `root_dir`, `target`).
+- **stdout:** `GraphFragment` JSON (`collector`, `collected_at`, `entities`, `edges`, `warnings`) matching [`spec/v1/fragment.schema.json`](spec/v1/fragment.schema.json).
+
+No recompilation or fork of `ithildin` is required — write collectors in Go, Python, Bash, or TypeScript.
+
+### Formal JSON Schemas (`spec/v1/`)
+
+- [`spec/v1/schema.json`](spec/v1/schema.json) — `IntentDocument` (`.ithildin/intent/*.yaml`)
+- [`spec/v1/config.schema.json`](spec/v1/config.schema.json) — `Config` (`.ithildin/config.yaml`)
+- [`spec/v1/fragment.schema.json`](spec/v1/fragment.schema.json) — `GraphFragment` (external collector stdout)
+
+---
+
+## Design Choices & Security Model
+
+- **Zero-daemon, Git-native:** No database, background agent, or operator — everything runs from one static Go binary against `.ithildin/`.
+- **Reuses existing CLI auth:** Built-in `kubernetes`, `proxmox`, `libvirt`, `linux-host`, and `docker` collectors intentionally shell out to read-only `kubectl`, `ssh`, `virsh`, and `docker` commands rather than bundling heavy vendor SDKs. Credentials stay in your existing `~/.kube/config` and SSH agent.
+- **Secret hygiene enforced at validation time:** `ithildin validate` rejects plaintext attributes matching secret key patterns (`password`, `secret`, `token`, `api_key`, `private_key`, etc.) unless referenced via `${ENV_VAR}` / `env:VAR`.
+- **Safe shell interpolation:** `linux-host` sanitizes systemd unit names and mount paths (rejecting traversal/shell metacharacters) and quotes remote command arguments.
+
+---
+
+## License
+
+MIT

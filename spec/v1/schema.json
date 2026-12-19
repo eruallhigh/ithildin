@@ -1,0 +1,132 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/mikel/ithildin/spec/v1/schema.json",
+  "title": "ithildin/v1 IntentDocument",
+  "type": "object",
+  "properties": {
+    "apiVersion": {
+      "const": "ithildin/v1"
+    },
+    "entities": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/entity" }
+    },
+    "edges": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/edge" }
+    },
+    "guardrails": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/guardrail" }
+    },
+    "runbooks": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/runbook" }
+    }
+  },
+  "$defs": {
+    "entityKind": {
+      "type": "string",
+      "enum": [
+        "network", "vip", "dns_zone", "host", "cluster", "compute",
+        "workload", "storage", "database", "route", "code_unit",
+        "backup", "monitor", "runbook"
+      ]
+    },
+    "edgeKind": {
+      "type": "string",
+      "enum": [
+        "hosts", "member_of", "runs_on", "routes_to", "depends_on",
+        "mounts", "replicates_to", "backs_up_to", "defined_in", "governed_by"
+      ]
+    },
+    "entity": {
+      "type": "object",
+      "required": ["id", "kind", "name"],
+      "properties": {
+        "id": { "type": "string", "pattern": "^[a-z0-9][a-z0-9._:/-]*$" },
+        "kind": { "$ref": "#/$defs/entityKind" },
+        "name": { "type": "string", "minLength": 1 },
+        "layer": { "type": "string" },
+        "description": { "type": "string" },
+        "status": { "type": "string", "enum": ["healthy", "degraded", "down", "stopped", "unknown"] },
+        "criticality": { "type": "string", "enum": ["critical", "high", "medium", "low"] },
+        "collector": { "type": "string" },
+        "tags": { "type": "array", "items": { "type": "string" } },
+        "addresses": { "type": "array", "items": { "type": "string" } },
+        "attributes": { "type": "object" },
+        "quorum": {
+          "type": "object",
+          "required": ["required"],
+          "properties": {
+            "required": { "type": "integer", "minimum": 1 },
+            "total": { "type": "integer", "minimum": 1 },
+            "role": { "type": "string" }
+          }
+        }
+      }
+    },
+    "edge": {
+      "type": "object",
+      "required": ["from", "to", "kind"],
+      "properties": {
+        "from": { "type": "string" },
+        "to": { "type": "string" },
+        "kind": { "$ref": "#/$defs/edgeKind" },
+        "criticality": { "type": "string", "enum": ["hard", "soft"] },
+        "label": { "type": "string" },
+        "attributes": { "type": "object" }
+      }
+    },
+    "guardrail": {
+      "type": "object",
+      "required": ["id", "severity", "applies_to", "actions", "message"],
+      "properties": {
+        "id": { "type": "string" },
+        "name": { "type": "string" },
+        "severity": { "type": "string", "enum": ["block", "warn"] },
+        "applies_to": {
+          "type": "object",
+          "properties": {
+            "entity_ids": { "type": "array", "items": { "type": "string" } },
+            "kinds": { "type": "array", "items": { "$ref": "#/$defs/entityKind" } },
+            "tags": { "type": "array", "items": { "type": "string" } }
+          }
+        },
+        "actions": { "type": "array", "items": { "type": "string" }, "minItems": 1 },
+        "message": { "type": "string" },
+        "runbook_id": { "type": "string" },
+        "checks": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["type"],
+            "properties": {
+              "type": { "type": "string" },
+              "target": { "type": "string" },
+              "command": { "type": "string" },
+              "message": { "type": "string" }
+            }
+          }
+        }
+      }
+    },
+    "runbook": {
+      "type": "object",
+      "required": ["id", "name"],
+      "properties": {
+        "id": { "type": "string" },
+        "name": { "type": "string" },
+        "description": { "type": "string" },
+        "commands": { "type": "array", "items": { "type": "string" } },
+        "doc_path": { "type": "string" }
+      }
+    },
+    "graphFragment": {
+      "$ref": "fragment.schema.json"
+    },
+    "config": {
+      "$ref": "config.schema.json"
+    }
+  }
+}

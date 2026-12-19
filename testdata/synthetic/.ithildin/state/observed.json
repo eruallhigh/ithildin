@@ -1,0 +1,29 @@
+{
+  "apiVersion": "ithildin/v1",
+  "collected_at": "2026-12-19T12:00:00Z",
+  "fragments": [
+    {
+      "collector": "synthetic-observer",
+      "collected_at": "2026-12-19T12:00:00Z",
+      "entities": [
+        { "id": "vip:ingress", "kind": "vip", "name": "Ingress Floating VIP", "status": "healthy", "addresses": ["198.51.100.10"] },
+        { "id": "route:api", "kind": "route", "name": "api.example.internal", "status": "healthy", "addresses": ["https://api.example.internal"] },
+        { "id": "host:hv-1", "kind": "host", "name": "Hypervisor 1", "status": "healthy", "addresses": ["10.10.0.11"] },
+        { "id": "host:hv-2", "kind": "host", "name": "Hypervisor 2", "status": "healthy", "addresses": ["10.10.0.12"] },
+        { "id": "host:dev-1", "kind": "host", "name": "Workstation (QDevice)", "status": "healthy", "addresses": ["10.10.0.25"] },
+        { "id": "host:nas-1", "kind": "host", "name": "Storage Server", "status": "healthy", "addresses": ["10.10.0.20"] },
+        { "id": "cluster:hv-cluster", "kind": "cluster", "name": "Hypervisor Cluster", "status": "healthy" },
+        { "id": "cluster:k8s", "kind": "cluster", "name": "Kubernetes Control Plane", "status": "healthy" },
+        { "id": "compute:k8s-1", "kind": "compute", "name": "k8s-node-1", "status": "healthy", "addresses": ["10.10.0.41"] },
+        { "id": "compute:k8s-2", "kind": "compute", "name": "k8s-node-2", "status": "healthy", "addresses": ["10.10.0.42"] },
+        { "id": "compute:k8s-3", "kind": "compute", "name": "k8s-node-3", "status": "healthy", "addresses": ["10.10.0.43"] },
+        { "id": "storage:nas-pool", "kind": "storage", "name": "RAIDZ2 Shared Pool", "status": "healthy", "attributes": { "protocol": "smb2" } },
+        { "id": "db:pg-1", "kind": "database", "name": "Postgres Primary", "status": "healthy" },
+        { "id": "db:pg-2", "kind": "database", "name": "Postgres Standby", "status": "healthy" },
+        { "id": "wl:api", "kind": "workload", "name": "API Service", "status": "healthy" },
+        { "id": "wl:legacy-app", "kind": "workload", "name": "Single-Node Legacy App", "status": "healthy" },
+        { "id": "wl:shadow-debug", "kind": "workload", "name": "Forgotten Debug Pod", "status": "degraded" }
+      ]
+    }
+  ]
+}

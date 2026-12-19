@@ -1,0 +1,312 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{{TITLE}} — ithildin Topology Map</title>
+<style>
+  :root {
+    --bg: #0b1020;
+    --panel: #11182c;
+    --card: #161f38;
+    --border: #253358;
+    --text: #e2e8f0;
+    --muted: #94a3b8;
+    --accent: #38bdf8;
+    --ok: #22c55e;
+    --warn: #f59e0b;
+    --crit: #ef4444;
+    --spof: #fb923c;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+    background: var(--bg); color: var(--text); display: flex; flex-direction: column; height: 100vh;
+  }
+  header {
+    display: flex; align-items: center; gap: 16px; flex-wrap: wrap;
+    padding: 12px 20px; background: var(--panel); border-bottom: 1px solid var(--border);
+  }
+  header h1 { font-size: 16px; margin: 0; color: var(--accent); letter-spacing: 0.02em; }
+  .stats { display: flex; gap: 10px; font-size: 12px; color: var(--muted); }
+  .stat-pill { background: var(--card); border: 1px solid var(--border); border-radius: 999px; padding: 3px 10px; }
+  .controls { margin-left: auto; display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+  input[type="search"] {
+    background: var(--bg); border: 1px solid var(--border); color: var(--text);
+    border-radius: 6px; padding: 6px 10px; font-size: 13px; width: 220px;
+  }
+  .tabs { display: flex; gap: 6px; flex-wrap: wrap; padding: 8px 20px; background: var(--panel); border-bottom: 1px solid var(--border); }
+  .tab {
+    background: var(--card); color: var(--muted); border: 1px solid var(--border);
+    border-radius: 6px; padding: 4px 10px; font-size: 12px; cursor: pointer;
+  }
+  .tab.active { background: var(--accent); color: #06101f; border-color: var(--accent); font-weight: 600; }
+  main { display: flex; flex: 1; overflow: hidden; }
+  #canvas {
+    flex: 1; overflow: auto; padding: 18px 20px; position: relative;
+  }
+  .lane { margin-bottom: 18px; background: rgba(17,24,44,0.65); border: 1px solid var(--border); border-radius: 10px; padding: 12px 14px; }
+  .lane-title { font-size: 11px; text-transform: uppercase; letter-spacing: 0.08em; color: var(--muted); margin-bottom: 10px; display: flex; justify-content: space-between; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 10px; }
+  .node {
+    background: var(--card); border: 1px solid var(--border); border-radius: 8px;
+    padding: 10px 12px; cursor: pointer; transition: transform 0.08s, border-color 0.12s, opacity 0.12s;
+    position: relative;
+  }
+  .node:hover { border-color: var(--accent); transform: translateY(-1px); }
+  .node.selected { border-color: var(--accent); box-shadow: 0 0 0 2px rgba(56,189,248,0.35); }
+  .node.dim { opacity: 0.25; }
+  .node.impact-outage { border-color: var(--crit); box-shadow: 0 0 0 1px rgba(239,68,68,0.5); }
+  .node.impact-degraded { border-color: var(--warn); box-shadow: 0 0 0 1px rgba(245,158,11,0.5); }
+  .node-top { display: flex; justify-content: space-between; align-items: center; gap: 6px; margin-bottom: 4px; }
+  .kind { font-size: 10px; text-transform: uppercase; color: var(--accent); letter-spacing: 0.06em; }
+  .name { font-size: 13px; font-weight: 600; word-break: break-word; }
+  .id { font-size: 11px; color: var(--muted); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; margin-top: 2px; word-break: break-all; }
+  .addr { font-size: 11px; color: #cbd5e1; margin-top: 4px; }
+  .badges { display: flex; gap: 4px; flex-wrap: wrap; margin-top: 6px; }
+  .badge { font-size: 10px; padding: 1px 6px; border-radius: 4px; font-weight: 600; }
+  .b-ok { background: rgba(34,197,94,0.15); color: var(--ok); }
+  .b-warn { background: rgba(245,158,11,0.18); color: var(--warn); }
+  .b-crit { background: rgba(239,68,68,0.18); color: var(--crit); }
+  .b-spof { background: rgba(251,146,60,0.18); color: var(--spof); }
+  .b-drift { background: rgba(234,179,8,0.18); color: #fde047; }
+  aside {
+    width: 390px; max-width: 45vw; background: var(--panel); border-left: 1px solid var(--border);
+    padding: 16px; overflow-y: auto; font-size: 13px;
+  }
+  aside h2 { margin: 0 0 4px 0; font-size: 16px; color: var(--accent); }
+  aside h3 { margin: 14px 0 6px 0; font-size: 11px; text-transform: uppercase; letter-spacing: 0.07em; color: var(--muted); }
+  .kv { display: grid; grid-template-columns: 115px 1fr; gap: 4px 8px; font-size: 12px; }
+  .kv div:nth-child(odd) { color: var(--muted); }
+  .list-item { background: var(--card); border: 1px solid var(--border); border-radius: 6px; padding: 7px 9px; margin-bottom: 6px; font-size: 12px; cursor: pointer; }
+  .list-item:hover { border-color: var(--accent); }
+  pre.cmd {
+    background: var(--bg); border: 1px solid var(--border); border-radius: 6px; padding: 7px 9px;
+    font-size: 11px; overflow-x: auto; position: relative; margin: 4px 0; cursor: pointer;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  }
+  pre.cmd:hover { border-color: var(--accent); }
+  .legend { display: flex; gap: 10px; font-size: 11px; color: var(--muted); padding: 0 20px 8px; }
+  .muted { color: var(--muted); font-size: 12px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>&#10023; {{TITLE}}</h1>
+  <div class="stats" id="stats"></div>
+  <div class="controls">
+    <input type="search" id="search" placeholder="Search id, IP, domain, tag..." />
+    <button class="tab" id="clearBtn">Clear Selection</button>
+  </div>
+</header>
+<div class="tabs" id="tabs"></div>
+<main>
+  <section id="canvas"></section>
+  <aside id="inspector"><div class="muted">Select any entity card to inspect its metadata, cross-layer dependencies, live blast radius, guardrails, and runbook commands.</div></aside>
+</main>
+<script>
+const DATA = {{DATA_JSON}};
+const entityById = {};
+(DATA.entities || []).forEach(e => { entityById[e.id] = e; });
+const driftById = {};
+(DATA.drift || []).forEach(d => { (driftById[d.entity_id] ||= []).push(d); });
+
+const layersSet = new Set();
+(DATA.entities || []).forEach(e => layersSet.add(e.layer || "unassigned"));
+const layerOrder = ["edge", "compute", "platform", "data", "code", "ops", "unassigned"];
+const layers = Array.from(layersSet).sort((a, b) => {
+  const ia = layerOrder.indexOf(a), ib = layerOrder.indexOf(b);
+  return (ia === -1 ? 99 : ia) - (ib === -1 ? 99 : ib) || a.localeCompare(b);
+});
+
+let activeLayer = layers.includes("code") && layers.length > 1 ? "runtime" : "all";
+let searchTerm = "";
+let selectedId = null;
+
+function esc(s) {
+  return String(s == null ? "" : s).replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+}
+
+function renderStats() {
+  const s = DATA.summary || {};
+  const driftCount = (DATA.drift || []).length;
+  document.getElementById("stats").innerHTML = [
+    `<span class="stat-pill">${s.entity_count || 0} entities</span>`,
+    `<span class="stat-pill">${s.edge_count || 0} edges</span>`,
+    `<span class="stat-pill">${s.spof_count || 0} SPOFs</span>`,
+    `<span class="stat-pill">${driftCount} drift</span>`,
+    `<span class="stat-pill">${s.has_observed ? "live state" : "intent only"}</span>`
+  ].join("");
+}
+
+function renderTabs() {
+  const items = layers.includes("code") && layers.length > 1 ? ["runtime", "all", ...layers] : ["all", ...layers];
+  document.getElementById("tabs").innerHTML = items.map(l =>
+    `<button class="tab ${activeLayer === l ? "active" : ""}" data-layer="${esc(l)}">${esc(l === "runtime" ? "INFRA & SERVICES" : l.toUpperCase())}</button>`
+  ).join("");
+  document.querySelectorAll("#tabs .tab").forEach(btn => {
+    btn.onclick = () => { activeLayer = btn.dataset.layer; renderTabs(); renderCanvas(); };
+  });
+}
+
+function matchesSearch(e) {
+  if (!searchTerm) return true;
+  const hay = [e.id, e.name, e.kind, e.layer, e.description, ...(e.addresses || []), ...(e.tags || []), JSON.stringify(e.attributes || {})].join(" ").toLowerCase();
+  return hay.includes(searchTerm);
+}
+
+function renderCanvas() {
+  const impact = selectedId && DATA.impacts ? DATA.impacts[selectedId] : null;
+  const outageSet = new Set();
+  const degradedSet = new Set();
+  if (impact) {
+    [...(impact.direct || []), ...(impact.transitive || [])].forEach(it => {
+      if (it.severity === "OUTAGE") outageSet.add(it.entity_id);
+      else if (it.severity === "DEGRADED") degradedSet.add(it.entity_id);
+    });
+  }
+
+  const html = layers.filter(l => activeLayer === "all" || (activeLayer === "runtime" ? l !== "code" : activeLayer === l)).map(layer => {
+    const ents = (DATA.entities || []).filter(e => (e.layer || "unassigned") === layer && matchesSearch(e));
+    if (!ents.length) return "";
+    const cards = ents.map(e => {
+      const classes = ["node"];
+      if (selectedId === e.id) classes.push("selected");
+      else if (selectedId) {
+        if (outageSet.has(e.id)) classes.push("impact-outage");
+        else if (degradedSet.has(e.id)) classes.push("impact-degraded");
+        else classes.push("dim");
+      }
+      const badges = [];
+      if (e.status === "down" || e.status === "degraded") badges.push(`<span class="badge b-crit">${esc(e.status)}</span>`);
+      else if (e.status === "healthy") badges.push(`<span class="badge b-ok">healthy</span>`);
+      if (e.quorum) badges.push(`<span class="badge b-ok">q:${e.quorum.required}/${e.quorum.total || "?"}</span>`);
+      if (DATA.spofs && DATA.spofs[e.id]) badges.push(`<span class="badge b-spof">SPOF</span>`);
+      if (driftById[e.id]) badges.push(`<span class="badge b-drift">DRIFT</span>`);
+      if (outageSet.has(e.id)) badges.push(`<span class="badge b-crit">OUTAGE</span>`);
+      if (degradedSet.has(e.id)) badges.push(`<span class="badge b-warn">DEGRADED</span>`);
+      const addr = (e.addresses || []).slice(0, 2).join(", ");
+      return `<div class="${classes.join(" ")}" data-id="${esc(e.id)}">
+        <div class="node-top"><span class="kind">${esc(e.kind)}</span></div>
+        <div class="name">${esc(e.name)}</div>
+        <div class="id">${esc(e.id)}</div>
+        ${addr ? `<div class="addr">${esc(addr)}</div>` : ""}
+        <div class="badges">${badges.join("")}</div>
+      </div>`;
+    }).join("");
+    return `<div class="lane"><div class="lane-title"><span>${esc(layer)}</span><span>${ents.length} item(s)</span></div><div class="grid">${cards}</div></div>`;
+  }).join("");
+
+  document.getElementById("canvas").innerHTML = html || `<div class="muted">No matching entities.</div>`;
+  document.querySelectorAll(".node").forEach(el => {
+    el.onclick = () => { selectedId = el.dataset.id; renderCanvas(); renderInspector(); };
+  });
+}
+
+function renderInspector() {
+  const pane = document.getElementById("inspector");
+  if (!selectedId || !entityById[selectedId]) {
+    pane.innerHTML = `<div class="muted">Select any entity card to inspect its metadata, cross-layer dependencies, live blast radius, guardrails, and runbook commands.</div>`;
+    return;
+  }
+  const e = entityById[selectedId];
+  const impact = DATA.impacts ? DATA.impacts[e.id] : null;
+  const outEdges = (DATA.edges || []).filter(x => x.from === e.id);
+  const inEdges = (DATA.edges || []).filter(x => x.to === e.id);
+  const drifts = driftById[e.id] || [];
+  const attrs = Object.entries(e.attributes || {});
+
+  let h = `<h2>${esc(e.name)}</h2><div class="id">${esc(e.id)}</div>`;
+  if (e.description) h += `<p class="muted">${esc(e.description)}</p>`;
+  h += `<h3>Metadata</h3><div class="kv">
+    <div>Kind</div><div>${esc(e.kind)}</div>
+    <div>Layer</div><div>${esc(e.layer || "—")}</div>
+    <div>Status</div><div>${esc(e.status || "unknown")}</div>
+    <div>Criticality</div><div>${esc(e.criticality || "—")}</div>
+    <div>Addresses</div><div>${esc((e.addresses || []).join(", ") || "—")}</div>
+    <div>Tags</div><div>${esc((e.tags || []).join(", ") || "—")}</div>
+    ${e.source_file ? `<div>Source</div><div>${esc(e.source_file)}</div>` : ""}
+  </div>`;
+
+  if (attrs.length) {
+    h += `<h3>Attributes</h3><div class="kv">` +
+      attrs.map(([k, v]) => `<div>${esc(k)}</div><div>${esc(typeof v === "object" ? JSON.stringify(v) : v)}</div>`).join("") +
+      `</div>`;
+  }
+
+  if (impact) {
+    h += `<h3>Blast Radius (${esc(impact.overall_severity)})</h3>`;
+    (impact.quorum_effects || []).forEach(q => {
+      h += `<div class="list-item">Quorum <b>${esc(q.status)}</b>: ${esc(q.cluster_id)} (${q.surviving}/${q.total}, need ${q.required})</div>`;
+    });
+    const all = [...(impact.direct || []), ...(impact.transitive || [])];
+    if (!all.length) h += `<div class="muted">No downstream outages or degradations.</div>`;
+    all.slice(0, 18).forEach(it => {
+      h += `<div class="list-item" data-jump="${esc(it.entity_id)}"><b>[${esc(it.severity)}]</b> ${esc(it.entity_id)}<div class="muted">${esc(it.reason)}</div></div>`;
+    });
+    if ((impact.guardrails || []).length) {
+      h += `<h3>Guardrails</h3>`;
+      impact.guardrails.forEach(gr => {
+        h += `<div class="list-item"><b>[${esc(gr.outcome)}]</b> ${esc(gr.name)}<div class="muted">${esc(gr.message)}</div></div>`;
+      });
+    }
+    if ((impact.runbooks || []).length) {
+      h += `<h3>Runbooks (click command to copy)</h3>`;
+      impact.runbooks.forEach(rb => {
+        h += `<div class="muted"><b>${esc(rb.name)}</b></div>`;
+        (rb.commands || []).forEach(cmd => {
+          h += `<pre class="cmd" data-copy="${esc(cmd)}" title="Click to copy">${esc(cmd)}</pre>`;
+        });
+      });
+    }
+  }
+
+  if (drifts.length) {
+    h += `<h3>Active Drift</h3>`;
+    drifts.forEach(d => {
+      h += `<div class="list-item"><b>[${esc(d.kind)}]</b> ${esc(d.message)}</div>`;
+    });
+  }
+
+  h += `<h3>CLI Quick Commands (click to copy)</h3>`;
+  [
+    `ithildin show ${e.id}`,
+    `ithildin impact ${e.id} --action reboot`,
+    `ithildin preflight reboot ${e.id}`
+  ].forEach(cmd => {
+    h += `<pre class="cmd" data-copy="${esc(cmd)}" title="Click to copy">${esc(cmd)}</pre>`;
+  });
+
+  if (outEdges.length || inEdges.length) {
+    h += `<h3>Relationships (${outEdges.length} out / ${inEdges.length} in)</h3>`;
+    outEdges.slice(0, 15).forEach(ed => {
+      h += `<div class="list-item" data-jump="${esc(ed.to)}">&rarr; <b>${esc(ed.kind)}</b> ${esc(ed.to)}</div>`;
+    });
+    inEdges.slice(0, 15).forEach(ed => {
+      h += `<div class="list-item" data-jump="${esc(ed.from)}">&larr; <b>${esc(ed.kind)}</b> ${esc(ed.from)}</div>`;
+    });
+  }
+
+  pane.innerHTML = h;
+  pane.querySelectorAll("[data-jump]").forEach(el => {
+    el.onclick = () => { selectedId = el.dataset.jump; renderCanvas(); renderInspector(); };
+  });
+  pane.querySelectorAll("[data-copy]").forEach(el => {
+    el.onclick = () => {
+      if (navigator.clipboard) navigator.clipboard.writeText(el.dataset.copy).catch(() => {});
+      const orig = el.textContent;
+      el.textContent = "Copied!";
+      setTimeout(() => { el.textContent = orig; }, 900);
+    };
+  });
+}
+
+document.getElementById("search").oninput = e => { searchTerm = e.target.value.trim().toLowerCase(); renderCanvas(); };
+document.getElementById("clearBtn").onclick = () => { selectedId = null; searchTerm = ""; document.getElementById("search").value = ""; renderCanvas(); renderInspector(); };
+
+renderStats();
+renderTabs();
+renderCanvas();
+</script>
+</body>
+</html>

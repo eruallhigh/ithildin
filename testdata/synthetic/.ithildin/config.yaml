@@ -1,0 +1,10 @@
+apiVersion: ithildin/v1
+project:
+  name: synthetic-demo
+  description: "Generic multi-layer example topology (2 hypervisors + QDevice + NAS + 3-node K8s + HA DB + ingress + code)"
+collectors:
+  - name: repo
+    type: git-repo
+    enabled: true
+    target:
+      path: "."
