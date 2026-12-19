@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://github.com/mikel/ithildin/spec/v1/schema.json",
+  "$id": "https://github.com/eruallhigh/ithildin/spec/v1/schema.json",
   "title": "ithildin/v1 IntentDocument",
   "type": "object",
   "additionalProperties": false,

@@ -5,7 +5,7 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/mikel/ithildin/internal/model"
+	"github.com/eruallhigh/ithildin/internal/model"
 )
 
 // GraphSummary is a compact, token-efficient overview ideal for AI agent orientation.

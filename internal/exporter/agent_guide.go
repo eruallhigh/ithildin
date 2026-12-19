@@ -4,7 +4,7 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/mikel/ithildin/internal/graph"
+	"github.com/eruallhigh/ithildin/internal/graph"
 )
 
 // ExportAgentGuide generates a concise, project-specific guide for AI agents (MCP or CLI).

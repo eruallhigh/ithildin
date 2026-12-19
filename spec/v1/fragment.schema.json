@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://github.com/mikel/ithildin/spec/v1/fragment.schema.json",
+  "$id": "https://github.com/eruallhigh/ithildin/spec/v1/fragment.schema.json",
   "title": "ithildin/v1 GraphFragment (External Collector Output)",
   "type": "object",
   "required": ["collector"],

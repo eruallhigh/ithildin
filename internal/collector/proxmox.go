@@ -8,7 +8,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/mikel/ithildin/internal/model"
+	"github.com/eruallhigh/ithildin/internal/model"
 )
 
 // ProxmoxCollector inspects a Proxmox VE host, its corosync quorum, VMs/LXCs, and storage via read-only SSH.

@@ -4,7 +4,7 @@ import (
 	"fmt"
 	"sort"
 
-	"github.com/mikel/ithildin/internal/model"
+	"github.com/eruallhigh/ithildin/internal/model"
 )
 
 // AnalyzeImpact simulates the failure/disruption of targetID and propagates cross-layer effects

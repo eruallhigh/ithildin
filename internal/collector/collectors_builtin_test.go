@@ -5,7 +5,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/mikel/ithildin/internal/model"
+	"github.com/eruallhigh/ithildin/internal/model"
 )
 
 type mockRunner struct {

@@ -6,7 +6,7 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/mikel/ithildin/internal/model"
+	"github.com/eruallhigh/ithildin/internal/model"
 )
 
 // MergedGraph combines declared intent with live observed state and drift findings.

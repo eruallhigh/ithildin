@@ -1,6 +1,6 @@
 BINARY := bin/ithildin
 VERSION ?= 0.1.0
-LDFLAGS := -ldflags "-s -w -X github.com/mikel/ithildin/internal/cli.Version=$(VERSION)"
+LDFLAGS := -ldflags "-s -w -X github.com/eruallhigh/ithildin/internal/cli.Version=$(VERSION)"
 
 .PHONY: all build test vet install clean
 

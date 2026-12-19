@@ -5,7 +5,7 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/mikel/ithildin/internal/graph"
+	"github.com/eruallhigh/ithildin/internal/graph"
 )
 
 // ExportMarkdown renders a structured Single Source of Truth Markdown document from a MergedGraph.

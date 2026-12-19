@@ -8,7 +8,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/mikel/ithildin/internal/model"
+	"github.com/eruallhigh/ithildin/internal/model"
 )
 
 // DockerCollector discovers running (and optionally stopped) Docker containers locally or via SSH.

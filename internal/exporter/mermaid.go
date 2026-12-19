@@ -5,8 +5,8 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/mikel/ithildin/internal/graph"
-	"github.com/mikel/ithildin/internal/model"
+	"github.com/eruallhigh/ithildin/internal/graph"
+	"github.com/eruallhigh/ithildin/internal/model"
 )
 
 // ExportMermaid renders a MergedGraph as a deterministic Mermaid flowchart TB.

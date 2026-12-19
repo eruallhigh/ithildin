@@ -9,13 +9,13 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/mikel/ithildin/internal/collector"
-	"github.com/mikel/ithildin/internal/exporter"
-	"github.com/mikel/ithildin/internal/graph"
-	"github.com/mikel/ithildin/internal/hook"
-	"github.com/mikel/ithildin/internal/loader"
-	"github.com/mikel/ithildin/internal/mcp"
-	"github.com/mikel/ithildin/internal/model"
+	"github.com/eruallhigh/ithildin/internal/collector"
+	"github.com/eruallhigh/ithildin/internal/exporter"
+	"github.com/eruallhigh/ithildin/internal/graph"
+	"github.com/eruallhigh/ithildin/internal/hook"
+	"github.com/eruallhigh/ithildin/internal/loader"
+	"github.com/eruallhigh/ithildin/internal/mcp"
+	"github.com/eruallhigh/ithildin/internal/model"
 )
 
 // Version is set at build time via -ldflags.

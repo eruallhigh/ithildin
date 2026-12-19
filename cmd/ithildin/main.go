@@ -3,7 +3,7 @@ package main
 import (
 	"os"
 
-	"github.com/mikel/ithildin/internal/cli"
+	"github.com/eruallhigh/ithildin/internal/cli"
 )
 
 func main() {

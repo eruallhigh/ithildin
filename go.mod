@@ -1,4 +1,4 @@
-module github.com/mikel/ithildin
+module github.com/eruallhigh/ithildin
 
 go 1.23
 

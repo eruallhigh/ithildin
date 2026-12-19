@@ -6,7 +6,7 @@ import (
 	"fmt"
 	"io"
 
-	"github.com/mikel/ithildin/internal/graph"
+	"github.com/eruallhigh/ithildin/internal/graph"
 )
 
 const ProtocolVersion = "2024-11-05"

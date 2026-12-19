@@ -8,7 +8,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/mikel/ithildin/internal/model"
+	"github.com/eruallhigh/ithildin/internal/model"
 )
 
 // KubernetesCollector discovers live cluster topology via read-only kubectl JSON queries.

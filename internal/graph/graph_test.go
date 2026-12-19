@@ -3,7 +3,7 @@ package graph
 import (
 	"testing"
 
-	"github.com/mikel/ithildin/internal/model"
+	"github.com/eruallhigh/ithildin/internal/model"
 )
 
 func buildSyntheticGraph() (*model.IntentDocument, *model.ObservedState) {

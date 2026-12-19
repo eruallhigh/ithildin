@@ -15,7 +15,10 @@ Named after the Elven star-moon inlay on the Doors of Durin that reveals hidden 
 ## Quickstart
 
 ```bash
-# Build
+# Install directly with Go
+go install github.com/eruallhigh/ithildin/cmd/ithildin@latest
+
+# Or build from source
 make build
 
 # Scaffold .ithildin/ in any repository

@@ -7,7 +7,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/mikel/ithildin/internal/model"
+	"github.com/eruallhigh/ithildin/internal/model"
 )
 
 // LibvirtCollector discovers KVM/QEMU virtual machines hosted by libvirt locally or over SSH.

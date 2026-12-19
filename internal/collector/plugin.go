@@ -12,7 +12,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/mikel/ithildin/internal/model"
+	"github.com/eruallhigh/ithildin/internal/model"
 )
 
 // Collector pulls live or repository state and emits a normalized GraphFragment.

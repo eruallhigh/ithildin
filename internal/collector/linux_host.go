@@ -8,7 +8,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/mikel/ithildin/internal/model"
+	"github.com/eruallhigh/ithildin/internal/model"
 )
 
 // LinuxHostCollector gathers host specs, ZFS pools, systemd units, and mount health locally or via SSH.

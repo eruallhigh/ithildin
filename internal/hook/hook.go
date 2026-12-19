@@ -8,8 +8,8 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/mikel/ithildin/internal/graph"
-	"github.com/mikel/ithildin/internal/model"
+	"github.com/eruallhigh/ithildin/internal/graph"
+	"github.com/eruallhigh/ithildin/internal/model"
 )
 
 // Input normalizes PreToolUse hook payloads from Claude Code, Antigravity, and generic wrappers.
