@@ -193,50 +193,85 @@ func (g *MergedGraph) AnalyzeImpact(targetID, action string) (*model.ImpactRepor
 		if failed[srcID] {
 			return
 		}
-		total := 0
-		hardDead := 0
-		softDead := 0
-		failover := 0
-		deg := 0
-		healthy := 0
-		firstSrc := ""
-		firstDead := ""
+		// Group routes_to targets by EntityKind so cross-layer hops (e.g. route -> vip AND route -> workload)
+		// are each treated as required tiers, while multiple same-kind backends remain HA-redundant.
+		type routeGroup struct {
+			total     int
+			hardDead  int
+			softDead  int
+			failover  int
+			deg       int
+			healthy   int
+			firstSrc  string
+			firstDead string
+		}
+		groups := make(map[string]*routeGroup)
 		for _, e := range g.outgoing[srcID] {
 			if e.Kind != model.EdgeRoutesTo {
 				continue
 			}
-			total++
+			kindKey := "unknown"
+			if tEnt, ok := g.Entities[e.To]; ok && tEnt.Kind != "" {
+				kindKey = string(tEnt.Kind)
+			}
+			grp := groups[kindKey]
+			if grp == nil {
+				grp = &routeGroup{}
+				groups[kindKey] = grp
+			}
+			grp.total++
 			if failed[e.To] {
-				if firstDead == "" {
-					firstDead = e.To
+				if grp.firstDead == "" {
+					grp.firstDead = e.To
 				}
-				if firstSrc == "" {
-					firstSrc = e.To
+				if grp.firstSrc == "" {
+					grp.firstSrc = e.To
 				}
 				if _, hasPeer := g.survivingReplicationPeer(e.To, failed); hasPeer {
-					failover++
+					grp.failover++
 				} else if e.EffectiveCriticality() == model.EdgeCriticalitySoft {
-					softDead++
+					grp.softDead++
 				} else {
-					hardDead++
+					grp.hardDead++
 				}
 			} else if degraded[e.To] {
-				if firstSrc == "" {
-					firstSrc = e.To
+				if grp.firstSrc == "" {
+					grp.firstSrc = e.To
 				}
-				deg++
+				grp.deg++
 			} else {
-				healthy++
+				grp.healthy++
 			}
 		}
-		if total == 0 || (hardDead == 0 && softDead == 0 && failover == 0 && deg == 0) {
+		if len(groups) == 0 {
 			return
 		}
-		d := depthOf[firstSrc] + 1
-		if (hardDead+softDead) == total && hardDead > 0 {
-			apply(srcID, model.ImpactOutage, fmt.Sprintf("all routing backend(s) failed (%s)", firstDead), d)
-		} else {
-			apply(srcID, model.ImpactDegraded, fmt.Sprintf("reduced routing backends (%d/%d targets healthy)", healthy, total), d)
+		keys := make([]string, 0, len(groups))
+		for k := range groups {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+
+		var degKey string
+		var degGrp *routeGroup
+		for _, k := range keys {
+			grp := groups[k]
+			if grp.hardDead == 0 && grp.softDead == 0 && grp.failover == 0 && grp.deg == 0 {
+				continue
+			}
+			d := depthOf[grp.firstSrc] + 1
+			if (grp.hardDead+grp.softDead) == grp.total && grp.hardDead > 0 {
+				apply(srcID, model.ImpactOutage, fmt.Sprintf("all %s routing target(s) failed (%s)", k, grp.firstDead), d)
+				return
+			}
+			if degGrp == nil {
+				degKey = k
+				degGrp = grp
+			}
+		}
+		if degGrp != nil {
+			d := depthOf[degGrp.firstSrc] + 1
+			apply(srcID, model.ImpactDegraded, fmt.Sprintf("reduced %s routing targets (%d/%d healthy)", degKey, degGrp.healthy, degGrp.total), d)
 		}
 	}
 

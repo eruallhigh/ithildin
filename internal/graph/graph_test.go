@@ -544,3 +544,39 @@ func TestFindSPOFsFiltersNoiseAndPreservesSharedIngress(t *testing.T) {
 		}
 	}
 }
+
+func TestRoutesToKindGroupedTiers(t *testing.T) {
+	intent := &model.IntentDocument{
+		APIVersion: model.SchemaVersion,
+		Entities: []model.Entity{
+			{ID: "route:app", Kind: model.KindRoute, Name: "app.internal", Criticality: model.CriticalityCritical},
+			{ID: "vip:ingress", Kind: model.KindVIP, Name: "Ingress VIP", Criticality: model.CriticalityCritical},
+			{ID: "wl:web-a", Kind: model.KindWorkload, Name: "web-a"},
+			{ID: "wl:web-b", Kind: model.KindWorkload, Name: "web-b"},
+		},
+		Edges: []model.Edge{
+			// Cross-layer route: requires VIP tier AND workload tier.
+			{From: "route:app", To: "vip:ingress", Kind: model.EdgeRoutesTo},
+			{From: "route:app", To: "wl:web-a", Kind: model.EdgeRoutesTo},
+			{From: "route:app", To: "wl:web-b", Kind: model.EdgeRoutesTo},
+			// Same-kind HA pool on VIP: 2 workloads.
+			{From: "vip:ingress", To: "wl:web-a", Kind: model.EdgeRoutesTo},
+			{From: "vip:ingress", To: "wl:web-b", Kind: model.EdgeRoutesTo},
+		},
+	}
+	g := Reconcile(intent, nil)
+
+	// Failing vip:ingress must OUTAGE route:app even though both workloads are healthy.
+	rv, _ := g.AnalyzeImpact("vip:ingress", "failure")
+	if rv.OverallSeverity != model.ImpactCritical || len(rv.Direct) != 1 || rv.Direct[0].EntityID != "route:app" || rv.Direct[0].Severity != model.ImpactOutage {
+		t.Fatalf("expected vip:ingress failure to cause OUTAGE on route:app, got %s %+v", rv.OverallSeverity, rv.Direct)
+	}
+
+	// Failing only wl:web-a must DEGRADE (not OUTAGE) both vip:ingress and route:app.
+	rw, _ := g.AnalyzeImpact("wl:web-a", "failure")
+	for _, item := range append(append([]model.ImpactItem(nil), rw.Direct...), rw.Transitive...) {
+		if (item.EntityID == "vip:ingress" || item.EntityID == "route:app") && item.Severity != model.ImpactDegraded {
+			t.Fatalf("expected %s to be DEGRADED when 1 of 2 backends fails, got %s (%s)", item.EntityID, item.Severity, item.Reason)
+		}
+	}
+}
