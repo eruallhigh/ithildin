@@ -1,0 +1,114 @@
+package hook
+
+import (
+	"testing"
+
+	"github.com/mikel/ithildin/internal/graph"
+	"github.com/mikel/ithildin/internal/model"
+)
+
+func sampleHookGraph() *graph.MergedGraph {
+	intent := &model.IntentDocument{
+		APIVersion: model.SchemaVersion,
+		Entities: []model.Entity{
+			{ID: "cluster:k8s", Kind: model.KindCluster, Name: "k8s", Quorum: &model.QuorumSpec{Required: 2, Total: 3}},
+			{ID: "host:hv-1", Kind: model.KindHost, Name: "hv-1", Addresses: []string{"10.10.0.11"}},
+			{ID: "host:nas-1", Kind: model.KindHost, Name: "nas-1", Addresses: []string{"10.10.0.20"}},
+			{ID: "compute:k8s-1", Kind: model.KindCompute, Name: "k8s-1", Addresses: []string{"10.10.0.41"}, Tags: []string{"ups-backed"}},
+			{ID: "compute:media", Kind: model.KindCompute, Name: "media", Attributes: map[string]any{"vmid": 100, "hypervisor": "hv-1"}},
+			{ID: "storage:nas-1/nas-pool", Kind: model.KindStorage, Name: "nas-pool"},
+		},
+		Edges: []model.Edge{
+			{From: "host:hv-1", To: "compute:k8s-1", Kind: model.EdgeHosts},
+			{From: "host:hv-1", To: "compute:media", Kind: model.EdgeHosts},
+			{From: "host:nas-1", To: "storage:nas-1/nas-pool", Kind: model.EdgeHosts},
+			{From: "compute:k8s-1", To: "cluster:k8s", Kind: model.EdgeMemberOf},
+		},
+		Runbooks: []model.Runbook{
+			{ID: "rb:drain", Name: "Drain", Commands: []string{"./scripts/node-maintenance.sh prepare-shutdown k8s-1"}},
+		},
+		Guardrails: []model.Guardrail{
+			{
+				ID:        "gr:nas-spof",
+				Name:      "Protect NAS",
+				Severity:  "block",
+				AppliesTo: model.GuardrailSelector{EntityIDs: []string{"host:nas-1", "storage:nas-1/nas-pool"}},
+				Actions:   []string{"reboot", "shutdown", "delete"},
+				Message:   "Manual window required.",
+			},
+			{
+				ID:        "gr:ups-drain",
+				Name:      "Protect UPS node",
+				Severity:  "block",
+				AppliesTo: model.GuardrailSelector{Tags: []string{"ups-backed"}},
+				Actions:   []string{"drain", "reboot", "shutdown"},
+				Message:   "Use maintenance script.",
+				RunbookID: "rb:drain",
+			},
+			{
+				ID:        "gr:hv-warn",
+				Name:      "Warn HV",
+				Severity:  "warn",
+				AppliesTo: model.GuardrailSelector{EntityIDs: []string{"host:hv-1"}},
+				Actions:   []string{"reboot"},
+				Message:   "Verify PBS backups.",
+			},
+			{
+				ID:        "gr:vm-stop",
+				Name:      "Warn VM stop",
+				Severity:  "warn",
+				AppliesTo: model.GuardrailSelector{EntityIDs: []string{"compute:media"}},
+				Actions:   []string{"shutdown"},
+				Message:   "Media VM stopping.",
+			},
+		},
+	}
+	return graph.Reconcile(intent, nil)
+}
+
+func TestParseInputAndShellTool(t *testing.T) {
+	tool, cmd, err := ParseInput([]byte(`{"tool_name":"Bash","tool_input":{"command":"kubectl drain k8s-1"}}`))
+	if err != nil || !IsShellTool(tool) || cmd != "kubectl drain k8s-1" {
+		t.Fatalf("claude payload failed: tool=%q cmd=%q err=%v", tool, cmd, err)
+	}
+	tool, cmd, err = ParseInput([]byte(`{"tool_name":"run_command","tool_input":{"CommandLine":"ssh root@10.10.0.20 reboot"}}`))
+	if err != nil || !IsShellTool(tool) || cmd != "ssh root@10.10.0.20 reboot" {
+		t.Fatalf("antigravity payload failed: tool=%q cmd=%q err=%v", tool, cmd, err)
+	}
+	tool, _, err = ParseInput([]byte(`{"tool_name":"Read","tool_input":{"file_path":"/tmp/x"}}`))
+	if err != nil || IsShellTool(tool) {
+		t.Fatalf("expected Read not to be a shell tool: tool=%q err=%v", tool, err)
+	}
+}
+
+func TestEvaluateCommand(t *testing.T) {
+	g := sampleHookGraph()
+
+	cases := []struct {
+		name        string
+		cmd         string
+		strict      bool
+		wantDec     string
+		wantBlocked bool
+	}{
+		{"kubectl drain blocked", "kubectl drain k8s-1 --ignore-daemonsets", false, "BLOCK", true},
+		{"ssh reboot by IP blocked", "ssh root@10.10.0.20 sudo reboot", false, "BLOCK", true},
+		{"ssh hv-1 blast radius blocked", "ssh root@10.10.0.11 reboot", false, "BLOCK", true},
+		{"ssh zpool destroy blocked", "ssh root@10.10.0.20 'zpool destroy nas-pool'", false, "BLOCK", true},
+		{"qm stop by vmid warns", "ssh root@10.10.0.11 qm stop 100", false, "WARN", false},
+		{"qm stop by vmid blocked in strict", "ssh root@10.10.0.11 qm stop 100", true, "WARN", true},
+		{"read-only kubectl allowed", "kubectl get pods -A", false, "PASS", false},
+		{"sanctioned wrapper script allowed", "./scripts/node-maintenance.sh prepare-shutdown k8s-1", false, "PASS", false},
+		{"echo mention allowed", "echo 'ssh root@10.10.0.20 reboot'", false, "PASS", false},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			res := EvaluateCommand(g, tc.cmd, tc.strict)
+			if res.Decision != tc.wantDec || res.Blocked != tc.wantBlocked {
+				t.Fatalf("cmd=%q strict=%v: got decision=%s blocked=%v (reason=%q), want %s blocked=%v",
+					tc.cmd, tc.strict, res.Decision, res.Blocked, res.Reason, tc.wantDec, tc.wantBlocked)
+			}
+		})
+	}
+}

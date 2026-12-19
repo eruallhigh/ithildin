@@ -137,3 +137,46 @@ func TestInitScaffoldImpactAndDriftClean(t *testing.T) {
 		t.Fatalf("expected 0 drift after init + discover, got code=%d out=%q err=%q", code, out.String(), errBuf.String())
 	}
 }
+
+func TestCLIHookPreToolUseAndSPOFsAll(t *testing.T) {
+	var out, errBuf bytes.Buffer
+	// Block ssh reboot on host:nas-1 (10.10.0.20) in testdata/synthetic.
+	payload := `{"tool_name":"Bash","tool_input":{"command":"ssh root@10.10.0.20 reboot"}}`
+	code := Run([]string{"--dir", "../../testdata/synthetic", "hook", "pre-tool-use"}, strings.NewReader(payload), &out, &errBuf)
+	if code != 2 || !strings.Contains(out.String(), `"decision":"block"`) {
+		t.Fatalf("expected exit 2 block JSON, got code=%d out=%q err=%q", code, out.String(), errBuf.String())
+	}
+
+	// Read-only kubectl command allowed.
+	out.Reset()
+	errBuf.Reset()
+	code = Run([]string{"--dir", "../../testdata/synthetic", "hook", "pre-tool-use"}, strings.NewReader(`{"tool_name":"Bash","tool_input":{"command":"kubectl get pods"}}`), &out, &errBuf)
+	if code != 0 {
+		t.Fatalf("expected read-only command allowed (exit 0), got %d out=%q err=%q", code, out.String(), errBuf.String())
+	}
+
+	// Repo without .ithildin/ silently exits 0.
+	emptyDir := t.TempDir()
+	out.Reset()
+	errBuf.Reset()
+	code = Run([]string{"--dir", emptyDir, "hook", "pre-tool-use"}, strings.NewReader(payload), &out, &errBuf)
+	if code != 0 {
+		t.Fatalf("expected exit 0 when no .ithildin dir exists, got %d out=%q err=%q", code, out.String(), errBuf.String())
+	}
+
+	// spofs vs spofs --all.
+	out.Reset()
+	errBuf.Reset()
+	if code = Run([]string{"--dir", "../../testdata/synthetic", "spofs"}, strings.NewReader(""), &out, &errBuf); code != 0 {
+		t.Fatalf("spofs failed: %d", code)
+	}
+	defOut := out.String()
+	out.Reset()
+	if code = Run([]string{"--dir", "../../testdata/synthetic", "spofs", "--all"}, strings.NewReader(""), &out, &errBuf); code != 0 {
+		t.Fatalf("spofs --all failed: %d", code)
+	}
+	allOut := out.String()
+	if len(allOut) <= len(defOut) {
+		t.Fatalf("expected spofs --all to include filtered entries:\ndefault:\n%s\nall:\n%s", defOut, allOut)
+	}
+}

@@ -496,3 +496,51 @@ func TestShouldExpectObservedScopedByKind(t *testing.T) {
 		}
 	}
 }
+
+func TestFindSPOFsFiltersNoiseAndPreservesSharedIngress(t *testing.T) {
+	intent, _ := buildSyntheticGraph()
+	// Add a shared ingress proxy fronting 2 routes (MUST stay in SPOFs)
+	// and a leaf workload fronting 1 route (MUST be filtered by default).
+	intent.Entities = append(intent.Entities,
+		model.Entity{ID: "wl:caddy", Kind: model.KindWorkload, Name: "Caddy", Criticality: model.CriticalityCritical},
+		model.Entity{ID: "route:r1", Kind: model.KindRoute, Name: "r1", Criticality: model.CriticalityHigh},
+		model.Entity{ID: "route:r2", Kind: model.KindRoute, Name: "r2", Criticality: model.CriticalityHigh},
+		model.Entity{ID: "wl:leaf", Kind: model.KindWorkload, Name: "Leaf"},
+		model.Entity{ID: "route:leaf", Kind: model.KindRoute, Name: "leaf.internal"},
+		model.Entity{ID: "host:empty-hv", Kind: model.KindHost, Name: "EmptyHV"},
+		model.Entity{ID: "compute:witness", Kind: model.KindCompute, Name: "Witness"},
+	)
+	intent.Edges = append(intent.Edges,
+		model.Edge{From: "route:r1", To: "wl:caddy", Kind: model.EdgeRoutesTo},
+		model.Edge{From: "route:r2", To: "wl:caddy", Kind: model.EdgeRoutesTo},
+		model.Edge{From: "route:leaf", To: "wl:leaf", Kind: model.EdgeRoutesTo},
+		model.Edge{From: "host:empty-hv", To: "compute:witness", Kind: model.EdgeHosts},
+		model.Edge{From: "compute:witness", To: "cluster:k8s", Kind: model.EdgeMemberOf},
+	)
+	g := Reconcile(intent, nil)
+
+	defaultIDs := make(map[string]bool)
+	for _, s := range g.FindSPOFs().Entries {
+		defaultIDs[s.EntityID] = true
+	}
+	for _, want := range []string{"host:nas-1", "storage:nas-share", "host:hv-1", "compute:node-1", "wl:caddy"} {
+		if !defaultIDs[want] {
+			t.Errorf("expected real SPOF %s in default FindSPOFs, got %+v", want, defaultIDs)
+		}
+	}
+	for _, noise := range []string{"wl:leaf", "host:empty-hv", "compute:node-2"} {
+		if defaultIDs[noise] {
+			t.Errorf("expected noisy entity %s filtered from default FindSPOFs, got %+v", noise, defaultIDs)
+		}
+	}
+
+	allIDs := make(map[string]bool)
+	for _, s := range g.FindSPOFsWithOptions(SPOFOptions{IncludeAll: true}).Entries {
+		allIDs[s.EntityID] = true
+	}
+	for _, wantAll := range []string{"wl:leaf", "host:empty-hv", "compute:node-2"} {
+		if !allIDs[wantAll] {
+			t.Errorf("expected %s in FindSPOFsWithOptions(IncludeAll: true), got %+v", wantAll, allIDs)
+		}
+	}
+}

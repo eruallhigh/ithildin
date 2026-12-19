@@ -12,6 +12,7 @@ import (
 	"github.com/mikel/ithildin/internal/collector"
 	"github.com/mikel/ithildin/internal/exporter"
 	"github.com/mikel/ithildin/internal/graph"
+	"github.com/mikel/ithildin/internal/hook"
 	"github.com/mikel/ithildin/internal/loader"
 	"github.com/mikel/ithildin/internal/mcp"
 	"github.com/mikel/ithildin/internal/model"
@@ -386,6 +387,7 @@ func Run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	case "spofs":
 		fs := flag.NewFlagSet("spofs", flag.ContinueOnError)
 		fs.SetOutput(stderr)
+		all := fs.Bool("all", false, "include HA-absorbed peers, surviving cluster members, and 1:1 leaf routes")
 		asJSON := fs.Bool("json", false, "output JSON")
 		if err := fs.Parse(cmdArgs); err != nil {
 			return 1
@@ -395,7 +397,7 @@ func Run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 			fmt.Fprintf(stderr, "error: %v\n", err)
 			return 1
 		}
-		rep := g.FindSPOFs()
+		rep := g.FindSPOFsWithOptions(graph.SPOFOptions{IncludeAll: *all})
 		if *asJSON {
 			return writeJSON(stdout, rep)
 		}
@@ -537,6 +539,65 @@ func Run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		}
 		return 0
 
+	case "hook":
+		if len(cmdArgs) == 0 || cmdArgs[0] != "pre-tool-use" {
+			fmt.Fprintf(stderr, "usage: ithildin hook pre-tool-use [--strict] [--command CMD]\n")
+			return 1
+		}
+		fs := flag.NewFlagSet("hook pre-tool-use", flag.ContinueOnError)
+		fs.SetOutput(stderr)
+		strict := fs.Bool("strict", false, "block WARN decisions as well as BLOCK decisions")
+		cmdFlag := fs.String("command", "", "shell command to check (otherwise read JSON payload from stdin)")
+		if err := fs.Parse(cmdArgs[1:]); err != nil {
+			return 1
+		}
+		cmd := strings.TrimSpace(*cmdFlag)
+		if cmd == "" {
+			raw, err := io.ReadAll(stdin)
+			if err != nil {
+				fmt.Fprintf(stderr, "error: read hook stdin: %v\n", err)
+				return 1
+			}
+			toolName, parsedCmd, err := hook.ParseInput(raw)
+			if err != nil {
+				fmt.Fprintf(stderr, "error: %v\n", err)
+				return 1
+			}
+			if !hook.IsShellTool(toolName) || parsedCmd == "" {
+				return 0
+			}
+			cmd = parsedCmd
+		}
+		_, g, err := loadAndReconcile(dir, !explicitDir)
+		if err != nil {
+			// Safe to install globally: silently allow when the workspace does not use ithildin.
+			if strings.Contains(err.Error(), "no "+loader.DirName+" directory found") {
+				return 0
+			}
+			fmt.Fprintf(stderr, "warning: ithildin hook skipped: %v\n", err)
+			return 0
+		}
+		res := hook.EvaluateCommand(g, cmd, *strict)
+		if res.Blocked {
+			payload, _ := json.Marshal(map[string]string{
+				"decision": "block",
+				"reason":   res.Reason,
+			})
+			fmt.Fprintln(stdout, string(payload))
+			fmt.Fprintf(stderr, "[ithildin preflight BLOCK] %s\n", res.Reason)
+			for _, rb := range res.Runbooks {
+				fmt.Fprintf(stderr, "  Runbook %s\n", rb)
+			}
+			return 2
+		}
+		if res.Decision == "WARN" {
+			fmt.Fprintf(stderr, "[ithildin preflight WARN] %s\n", res.Reason)
+			for _, rb := range res.Runbooks {
+				fmt.Fprintf(stderr, "  Runbook %s\n", rb)
+			}
+		}
+		return 0
+
 	case "mcp":
 		// Verify project exists at startup, then hot-reload on every MCP request.
 		if _, _, err := loadAndReconcile(dir, !explicitDir); err != nil {
@@ -571,7 +632,7 @@ func hoistFlags(args []string) []string {
 		if strings.HasPrefix(a, "-") && a != "-" {
 			flags = append(flags, a)
 			// Hoist flag value when flag does not use '=' and is not a known boolean flag.
-			if !strings.Contains(a, "=") && a != "--json" && a != "-json" && i+1 < len(args) && !strings.HasPrefix(args[i+1], "-") {
+			if !strings.Contains(a, "=") && a != "--json" && a != "-json" && a != "--all" && a != "-all" && a != "--strict" && a != "-strict" && i+1 < len(args) && !strings.HasPrefix(args[i+1], "-") {
 				flags = append(flags, args[i+1])
 				i++
 			}
@@ -618,9 +679,10 @@ Commands:
   show <entity-id> [--depth N] [--direction both|out|in]  Inspect entity, neighbors, attrs & runbooks
   trace <from-id> <to-id>              Trace shortest cross-layer paths
   impact <entity-id> [--action A]      Quorum/HA-aware blast-radius analysis
-  spofs [--json]                       Rank single points of failure
+  spofs [--all] [--json]               Rank single points of failure (--all includes HA/leaf routes)
   drift [--json]                       Show declared vs observed drift (exit 2 on drift)
   preflight <action> <entity-id>       Evaluate guardrails before a change (exit 3 on block)
+  hook pre-tool-use [--strict] [--command CMD]  Enforce guardrails on agent shell calls (exit 2 on block)
   export <likec4|mermaid|markdown|html|agent-guide|json> [-o file]
   publish [--no-hooks]                 Run configured publishers in .ithildin/config.yaml
   mcp                                  Run JSON-RPC 2.0 MCP server on stdio

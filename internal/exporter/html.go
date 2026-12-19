@@ -4,7 +4,6 @@ import (
 	_ "embed"
 	"encoding/json"
 	"html"
-	"sort"
 	"strings"
 
 	"github.com/mikel/ithildin/internal/graph"
@@ -38,47 +37,8 @@ func ExportHTML(g *graph.MergedGraph, projectName string) string {
 			continue
 		}
 		impacts[e.ID] = rep
-		switch e.Kind {
-		case model.KindCodeUnit, model.KindRunbook, model.KindMonitor, model.KindBackup:
-			continue
-		}
-		var outages, critOutages []string
-		degraded := 0
-		for _, item := range rep.Direct {
-			if item.Severity == model.ImpactOutage {
-				outages = append(outages, item.EntityID)
-				if item.Criticality == model.CriticalityCritical {
-					critOutages = append(critOutages, item.EntityID)
-				}
-			} else if item.Severity == model.ImpactDegraded {
-				degraded++
-			}
-		}
-		for _, item := range rep.Transitive {
-			if item.Severity == model.ImpactOutage {
-				outages = append(outages, item.EntityID)
-				if item.Criticality == model.CriticalityCritical {
-					critOutages = append(critOutages, item.EntityID)
-				}
-			} else if item.Severity == model.ImpactDegraded {
-				degraded++
-			}
-		}
-		if len(outages) > 0 {
-			sort.Strings(outages)
-			sort.Strings(critOutages)
-			spofMap[e.ID] = model.SPOFEntry{
-				EntityID:         e.ID,
-				Name:             e.Name,
-				Kind:             e.Kind,
-				Layer:            e.Layer,
-				CriticalOutages:  len(critOutages),
-				TotalOutages:     len(outages),
-				DegradedCount:    degraded,
-				AffectedCritical: critOutages,
-				AffectedOutages:  outages,
-				Criticality:      e.Criticality,
-			}
+		if entry, ok := g.ClassifySPOF(e, rep, false); ok {
+			spofMap[e.ID] = entry
 		}
 	}
 

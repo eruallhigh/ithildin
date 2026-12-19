@@ -373,9 +373,149 @@ func (g *MergedGraph) AnalyzeImpact(targetID, action string) (*model.ImpactRepor
 	return report, nil
 }
 
-// FindSPOFs ranks every infrastructure entity whose simulated single failure causes OUTAGE to at least one other entity.
+// SPOFOptions tunes signal vs exhaustiveness for automated SPOF detection.
+type SPOFOptions struct {
+	IncludeAll bool
+}
+
+// ClassifySPOF evaluates whether a single entity's failure impact qualifies as a SPOF.
+// When includeAll is false, it absorbs HA replication peers whose failover survives,
+// surviving quorum-cluster members (when quorum itself survives), and 1:1 leaf route tautologies.
+func (g *MergedGraph) ClassifySPOF(ent *model.Entity, rep *model.ImpactReport, includeAll bool) (model.SPOFEntry, bool) {
+	if ent == nil || rep == nil {
+		return model.SPOFEntry{}, false
+	}
+	switch ent.Kind {
+	case model.KindCodeUnit, model.KindRunbook, model.KindMonitor, model.KindBackup:
+		return model.SPOFEntry{}, false
+	}
+
+	failedSet := map[string]bool{ent.ID: true}
+	for _, item := range rep.Direct {
+		if item.Severity == model.ImpactOutage {
+			failedSet[item.EntityID] = true
+		}
+	}
+	for _, item := range rep.Transitive {
+		if item.Severity == model.ImpactOutage {
+			failedSet[item.EntityID] = true
+		}
+	}
+
+	clusterLostQuorum := make(map[string]bool)
+	for _, q := range rep.QuorumEffects {
+		if q.Status == model.ImpactOutage {
+			clusterLostQuorum[q.ClusterID] = true
+		}
+	}
+
+	isAbsorbedClusterMember := func(id string) bool {
+		e, ok := g.Entities[id]
+		if !ok || (e.Kind != model.KindCompute && e.Kind != model.KindHost) {
+			return false
+		}
+		hasQuorumCluster := false
+		for _, edge := range g.outgoing[id] {
+			if edge.Kind != model.EdgeMemberOf || !isVotingMemberEdge(edge) {
+				continue
+			}
+			cl, ok := g.Entities[edge.To]
+			if !ok || cl.Quorum == nil {
+				continue
+			}
+			hasQuorumCluster = true
+			if clusterLostQuorum[cl.ID] {
+				return false
+			}
+		}
+		return hasQuorumCluster
+	}
+
+	var outages []string
+	var critOutages []string
+	degraded := 0
+	processItem := func(item model.ImpactItem) {
+		if item.Severity == model.ImpactDegraded {
+			degraded++
+			return
+		}
+		if item.Severity != model.ImpactOutage {
+			return
+		}
+		if !includeAll {
+			if _, hasPeer := g.survivingReplicationPeer(item.EntityID, failedSet); hasPeer {
+				degraded++
+				return
+			}
+			if isAbsorbedClusterMember(item.EntityID) {
+				degraded++
+				return
+			}
+		}
+		outages = append(outages, item.EntityID)
+		if item.Criticality == model.CriticalityCritical {
+			critOutages = append(critOutages, item.EntityID)
+		}
+	}
+	for _, item := range rep.Direct {
+		processItem(item)
+	}
+	for _, item := range rep.Transitive {
+		processItem(item)
+	}
+	if len(outages) == 0 {
+		return model.SPOFEntry{}, false
+	}
+
+	// Filter 1:1 leaf tautologies (e.g. single workload/db/vip -> single route), while preserving
+	// shared ingress proxies/VIPs that front multiple routes (routeCount > 1).
+	if !includeAll && (ent.Kind == model.KindWorkload || ent.Kind == model.KindDatabase || ent.Kind == model.KindVIP) {
+		nonRouteVIP := 0
+		routeCount := 0
+		for _, id := range outages {
+			e := g.Entities[id]
+			if e == nil {
+				continue
+			}
+			switch e.Kind {
+			case model.KindRoute:
+				routeCount++
+			case model.KindVIP:
+				// Treat fronting VIP alongside route as part of the same ingress path.
+			default:
+				nonRouteVIP++
+			}
+		}
+		if nonRouteVIP == 0 && routeCount <= 1 {
+			return model.SPOFEntry{}, false
+		}
+	}
+
+	sort.Strings(outages)
+	sort.Strings(critOutages)
+	return model.SPOFEntry{
+		EntityID:         ent.ID,
+		Name:             ent.Name,
+		Kind:             ent.Kind,
+		Layer:            ent.Layer,
+		CriticalOutages:  len(critOutages),
+		TotalOutages:     len(outages),
+		DegradedCount:    degraded,
+		AffectedCritical: critOutages,
+		AffectedOutages:  outages,
+		Criticality:      ent.Criticality,
+	}, true
+}
+
+// FindSPOFs ranks high-signal single points of failure across the graph.
+// HA replication peers, surviving cluster members, and 1:1 leaf route tautologies are filtered by default.
 func (g *MergedGraph) FindSPOFs() *model.SPOFReport {
-	if g.spofCache != nil {
+	return g.FindSPOFsWithOptions(SPOFOptions{IncludeAll: false})
+}
+
+// FindSPOFsWithOptions ranks single points of failure using the supplied filtering options.
+func (g *MergedGraph) FindSPOFsWithOptions(opts SPOFOptions) *model.SPOFReport {
+	if !opts.IncludeAll && g.spofCache != nil {
 		return g.spofCache
 	}
 	var entries []model.SPOFEntry
@@ -388,46 +528,9 @@ func (g *MergedGraph) FindSPOFs() *model.SPOFReport {
 		if err != nil {
 			continue
 		}
-		var outages []string
-		var critOutages []string
-		degraded := 0
-		for _, item := range rep.Direct {
-			if item.Severity == model.ImpactOutage {
-				outages = append(outages, item.EntityID)
-				if item.Criticality == model.CriticalityCritical {
-					critOutages = append(critOutages, item.EntityID)
-				}
-			} else if item.Severity == model.ImpactDegraded {
-				degraded++
-			}
+		if entry, ok := g.ClassifySPOF(ent, rep, opts.IncludeAll); ok {
+			entries = append(entries, entry)
 		}
-		for _, item := range rep.Transitive {
-			if item.Severity == model.ImpactOutage {
-				outages = append(outages, item.EntityID)
-				if item.Criticality == model.CriticalityCritical {
-					critOutages = append(critOutages, item.EntityID)
-				}
-			} else if item.Severity == model.ImpactDegraded {
-				degraded++
-			}
-		}
-		if len(outages) == 0 {
-			continue
-		}
-		sort.Strings(outages)
-		sort.Strings(critOutages)
-		entries = append(entries, model.SPOFEntry{
-			EntityID:         ent.ID,
-			Name:             ent.Name,
-			Kind:             ent.Kind,
-			Layer:            ent.Layer,
-			CriticalOutages:  len(critOutages),
-			TotalOutages:     len(outages),
-			DegradedCount:    degraded,
-			AffectedCritical: critOutages,
-			AffectedOutages:  outages,
-			Criticality:      ent.Criticality,
-		})
 	}
 
 	sort.Slice(entries, func(i, j int) bool {
@@ -440,11 +543,14 @@ func (g *MergedGraph) FindSPOFs() *model.SPOFReport {
 		return entries[i].EntityID < entries[j].EntityID
 	})
 
-	g.spofCache = &model.SPOFReport{
+	report := &model.SPOFReport{
 		Count:   len(entries),
 		Entries: entries,
 	}
-	return g.spofCache
+	if !opts.IncludeAll {
+		g.spofCache = report
+	}
+	return report
 }
 
 func isVotingMemberEdge(e model.Edge) bool {

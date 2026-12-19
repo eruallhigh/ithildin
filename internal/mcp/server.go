@@ -323,7 +323,13 @@ func (s *Server) callTool(name string, args map[string]any) map[string]any {
 		return okJSON(rep)
 
 	case "ithildin_spofs":
-		return okJSON(g.FindSPOFs())
+		includeAll := false
+		if args != nil {
+			if v, ok := args["include_all"].(bool); ok {
+				includeAll = v
+			}
+		}
+		return okJSON(g.FindSPOFsWithOptions(graph.SPOFOptions{IncludeAll: includeAll}))
 
 	case "ithildin_drift":
 		return okJSON(map[string]any{"count": len(g.Drift), "findings": g.Drift})
@@ -406,8 +412,13 @@ func toolDefinitions() []toolDef {
 		},
 		{
 			Name:        "ithildin_spofs",
-			Description: "Automatically detect and rank single points of failure (SPOFs) across the entire architecture graph.",
-			InputSchema: map[string]any{"type": "object", "properties": map[string]any{}},
+			Description: "Automatically detect and rank single points of failure (SPOFs) across the architecture graph (filters HA-absorbed members and 1:1 leaf routes unless include_all is true).",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"include_all": map[string]any{"type": "boolean", "default": false, "description": "Include HA-absorbed peers, surviving cluster members, and 1:1 leaf route tautologies"},
+				},
+			},
 		},
 		{
 			Name:        "ithildin_drift",

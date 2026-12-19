@@ -160,3 +160,27 @@ func TestMCPServer_NotificationAndTypeValidation(t *testing.T) {
 		t.Fatalf("expected id:null echoed for explicit null id request, got %s", lines[1])
 	}
 }
+
+func TestMCPServer_SPOFsIncludeAll(t *testing.T) {
+	g := graph.Reconcile(&model.IntentDocument{
+		APIVersion: model.SchemaVersion,
+		Entities: []model.Entity{
+			{ID: "wl:leaf", Kind: model.KindWorkload, Name: "Leaf"},
+			{ID: "route:leaf", Kind: model.KindRoute, Name: "leaf.internal"},
+		},
+		Edges: []model.Edge{{From: "route:leaf", To: "wl:leaf", Kind: model.EdgeRoutesTo}},
+	}, nil)
+	srv := NewServer("0.1.0-test", g)
+	reqs := strings.Join([]string{
+		`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"ithildin_spofs","arguments":{}}}`,
+		`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"ithildin_spofs","arguments":{"include_all":true}}}`,
+	}, "\n") + "\n"
+	var out bytes.Buffer
+	if err := srv.Serve(strings.NewReader(reqs), &out); err != nil {
+		t.Fatalf("Serve failed: %v", err)
+	}
+	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
+	if !strings.Contains(lines[0], `\"count\": 0`) || !strings.Contains(lines[1], `\"count\": 1`) {
+		t.Fatalf("expected default SPOFs=0 and include_all SPOFs=1, got:\n%s", out.String())
+	}
+}

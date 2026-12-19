@@ -75,7 +75,7 @@ drift:
 |---|---|
 | `0` | Success / clean / preflight PASS or WARN |
 | `1` | Validation, config, or runtime error |
-| `2` | Drift detected (`ithildin drift`) |
+| `2` | Drift detected (`ithildin drift`) or blocked tool call (`ithildin hook pre-tool-use`) |
 | `3` | Blocked by guardrail (`ithildin preflight`) |
 
 ---
@@ -115,8 +115,39 @@ Point any MCP-compatible client (Antigravity, Claude Code, Cursor, Codex) at `it
 - `ithildin query [search] [--kind ...] [--layer ...] [--tag ...]` — accepts positional search text (`ithildin query nas-1`) or `--search`.
 - `ithildin show <entity-id> [--depth N] [--direction both|out|in]` — prints description, tags, quorum, attributes, edges, guardrails, and runbooks. In `out` mode, follows downstream deps plus parent `hosts` edges without fanning out into unrelated sibling workloads.
 - `ithildin discover [--collector <name>]` — incremental single-collector updates preserve all other cached collector fragments in `.ithildin/state/observed.json`.
-- `ithildin preflight <action> <entity-id>` — supports canonical action aliases (`maintenance`/`maint` → `reboot`/`shutdown`/`drain`/`modify`, `restart`/`poweroff`/`halt`, `evacuate`/`cordon`, `destroy`/`rm`/`decommission`, `edit`/`update`/`upgrade`/`patch`). `warn`-severity guardrails are never silenced to `PASS` on `OUTAGE`/`CRITICAL` impact.
+- `ithildin spofs [--all] [--json]` — filters out HA-absorbed replication peers, surviving quorum-cluster members, and 1:1 leaf route tautologies by default so shared infrastructure bottlenecks stand out. Pass `--all` (or MCP `include_all: true`) for the exhaustive raw list.
+- `ithildin preflight <action> <entity-id>` — supports canonical action aliases (`maintenance`/`maint` → `reboot`/`shutdown`/`drain`/`modify`, `restart`/`poweroff`/`halt`, `evacuate`/`cordon`, `destroy`/`rm`/`decommission`, `edit`/`update`/`upgrade`/`patch`), propagates guardrails across `OUTAGE` blast radius, and never silences `warn` or `block` guardrails to `PASS` on `OUTAGE`/`CRITICAL` impact.
 - `ithildin mcp` — hot-reloads `.ithildin/intent/` and `observed.json` on every tool/resource call (no restart needed after editing intent or running `discover`).
+
+---
+
+## Enforced Guardrails (PreToolUse Hook)
+
+Turn guardrails from advisory MCP checks into hard blocks before an AI agent executes disruptive shell commands (`kubectl drain/cordon/delete`, `ssh ... reboot/shutdown/zpool destroy/qm stop`, `virsh`, `docker stop/rm`, `systemctl stop`):
+
+```json
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "ithildin hook pre-tool-use"
+          }
+        ]
+      }
+    ]
+  }
+}
+```
+
+See [`examples/hooks/claude-settings.json`](examples/hooks/claude-settings.json) and [`examples/hooks/pre-tool-use.sh`](examples/hooks/pre-tool-use.sh).
+
+- Accepts Claude Code (`tool_input.command`), Antigravity (`tool_input.CommandLine`), or flat (`{"command": "..."}`) stdin JSON, or `--command "..."`.
+- Silently exits `0` in repositories without `.ithildin/` or on non-shell tools, so it is safe to enable globally.
+- Exits `2` and emits `{"decision":"block","reason":"..."}` on stdout (plus linked runbook commands on stderr) whenever a guardrail returns `BLOCK` (or `WARN` when `--strict` is set).
 
 ---
 
