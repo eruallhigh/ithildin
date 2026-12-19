@@ -37,11 +37,14 @@ func RunLocalOrSSH(ctx context.Context, runner CmdRunner, sshTarget, script stri
 	if target == "" || target == "local" || target == "localhost" {
 		return runner.Run(ctx, "bash", "-c", script)
 	}
+	if strings.HasPrefix(target, "-") {
+		return nil, fmt.Errorf("invalid ssh target %q: must not start with '-'", target)
+	}
 	return runner.Run(ctx, "ssh",
 		"-o", "BatchMode=yes",
 		"-o", "ConnectTimeout=5",
 		"-o", "StrictHostKeyChecking=accept-new",
-		target, script,
+		"--", target, script,
 	)
 }
 

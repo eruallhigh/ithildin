@@ -1,0 +1,152 @@
+#!/usr/bin/env python3
+"""Example ithildin external collector plugin for Terraform v4 state JSON.
+
+Usage in .ithildin/config.yaml:
+  collectors:
+    - name: tf-prod
+      type: terraform-state
+      enabled: true
+      target:
+        path: terraform.tfstate
+
+Copy or symlink this executable into .ithildin/plugins/ or $PATH.
+Uses Python 3 stdlib only; emits a valid ithildin/v1 GraphFragment JSON on stdout.
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+import json
+import os
+import re
+import sys
+
+KIND_BY_TYPE = {
+    "aws_instance": ("compute", "compute"),
+    "google_compute_instance": ("compute", "compute"),
+    "azurerm_linux_virtual_machine": ("compute", "compute"),
+    "proxmox_vm_qemu": ("compute", "compute"),
+    "proxmox_virtual_environment_vm": ("compute", "compute"),
+    "hcloud_server": ("compute", "compute"),
+    "aws_db_instance": ("database", "data"),
+    "aws_rds_cluster": ("database", "data"),
+    "google_sql_database_instance": ("database", "data"),
+    "aws_s3_bucket": ("storage", "data"),
+    "aws_ebs_volume": ("storage", "data"),
+    "aws_efs_file_system": ("storage", "data"),
+    "aws_lb": ("vip", "edge"),
+    "aws_alb": ("vip", "edge"),
+    "aws_eip": ("vip", "edge"),
+    "aws_route53_record": ("route", "edge"),
+    "cloudflare_record": ("route", "edge"),
+    "aws_vpc": ("network", "edge"),
+    "aws_subnet": ("network", "edge"),
+    "aws_ecs_service": ("workload", "platform"),
+    "kubernetes_deployment": ("workload", "platform"),
+    "kubernetes_stateful_set": ("workload", "platform"),
+}
+
+SAFE_ADDR_KEYS = ("private_ip", "public_ip", "endpoint", "address", "fqdn", "ipv4_address")
+SANITIZE_RE = re.compile(r"[^a-z0-9._:/-]+")
+
+
+def sanitize_id(raw: str) -> str:
+    s = SANITIZE_RE.sub("-", raw.strip().lower()).strip("-._:/")
+    return s or "unnamed"
+
+
+def resource_key(res: dict) -> str:
+    module = res.get("module", "")
+    rtype = res.get("type", "")
+    name = res.get("name", "")
+    base = f"{rtype}.{name}"
+    return f"{module}.{base}" if module else base
+
+
+def main() -> int:
+    req = json.load(sys.stdin)
+    collector_name = req.get("name") or "terraform-state"
+    root_dir = req.get("root_dir") or "."
+    target = req.get("target") or {}
+    state_path = target.get("path") or "terraform.tfstate"
+    if not os.path.isabs(state_path):
+        state_path = os.path.join(root_dir, state_path)
+
+    with open(state_path, "r", encoding="utf-8") as fh:
+        state = json.load(fh)
+
+    entities = []
+    edges = []
+    addr_to_id: dict[str, list[str]] = {}
+    pending_deps: list[tuple[str, str]] = []
+
+    for res in state.get("resources") or []:
+        if res.get("mode", "managed") != "managed":
+            continue
+        rtype = res.get("type", "")
+        mapping = KIND_BY_TYPE.get(rtype)
+        if not mapping:
+            continue
+        kind, layer = mapping
+        rkey = resource_key(res)
+        instances = res.get("instances") or []
+        for idx, inst in enumerate(instances):
+            attrs_in = inst.get("attributes") or {}
+            inst_name = res.get("name", rtype)
+            if len(instances) > 1:
+                suffix = inst.get("index_key", idx)
+                inst_name = f"{inst_name}-{suffix}"
+            ent_id = f"{kind}:tf:{sanitize_id(rtype)}/{sanitize_id(inst_name)}"
+
+            addresses = []
+            for ak in SAFE_ADDR_KEYS:
+                val = attrs_in.get(ak)
+                if isinstance(val, str) and val and val not in addresses:
+                    addresses.append(val)
+
+            ent_attrs = {"terraform_type": rtype}
+            if res.get("module"):
+                ent_attrs["module"] = res["module"]
+            if isinstance(attrs_in.get("id"), str) and attrs_in["id"]:
+                ent_attrs["tf_id"] = attrs_in["id"]
+
+            entities.append({
+                "id": ent_id,
+                "kind": kind,
+                "name": str(attrs_in.get("name") or inst_name),
+                "layer": layer,
+                "status": "healthy",
+                "addresses": addresses,
+                "attributes": ent_attrs,
+            })
+            addr_to_id.setdefault(rkey, []).append(ent_id)
+            for dep in inst.get("dependencies") or []:
+                pending_deps.append((ent_id, dep))
+
+    seen_edges = set()
+    for src_id, dep_key in pending_deps:
+        for dst_id in addr_to_id.get(dep_key, []):
+            if src_id == dst_id:
+                continue
+            ek = (src_id, dst_id, "depends_on")
+            if ek in seen_edges:
+                continue
+            seen_edges.add(ek)
+            edges.append({"from": src_id, "to": dst_id, "kind": "depends_on"})
+
+    entities.sort(key=lambda e: e["id"])
+    edges.sort(key=lambda e: (e["from"], e["to"], e["kind"]))
+
+    frag = {
+        "collector": collector_name,
+        "collected_at": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "entities": entities,
+        "edges": edges,
+    }
+    json.dump(frag, sys.stdout, indent=2)
+    sys.stdout.write("\n")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

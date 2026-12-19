@@ -71,3 +71,42 @@ EOF
 		t.Fatalf("expected host:ext-1, got %s", state.Fragments[0].Entities[0].ID)
 	}
 }
+
+func TestExampleTerraformStatePlugin(t *testing.T) {
+	pluginPath, err := filepath.Abs(filepath.Join("..", "..", "examples", "plugins", "ithildin-collector-terraform-state"))
+	if err != nil {
+		t.Fatalf("abs path failed: %v", err)
+	}
+	dir := t.TempDir()
+	tfState := `{
+  "version": 4,
+  "resources": [
+    {
+      "mode": "managed",
+      "type": "aws_db_instance",
+      "name": "main",
+      "instances": [{"attributes": {"id": "db-1", "name": "main-db", "endpoint": "main.db.internal:5432", "password": "MUST_NOT_LEAK"}}]
+    },
+    {
+      "mode": "managed",
+      "type": "aws_instance",
+      "name": "app",
+      "instances": [{"attributes": {"id": "i-123", "private_ip": "10.0.1.5"}, "dependencies": ["aws_db_instance.main"]}]
+    }
+  ]
+}`
+	if err := os.WriteFile(filepath.Join(dir, "terraform.tfstate"), []byte(tfState), 0o644); err != nil {
+		t.Fatalf("write tfstate failed: %v", err)
+	}
+	col := NewExternalPluginCollector("tf", "terraform-state", dir, pluginPath)
+	frag, err := col.Collect(context.Background(), map[string]any{"path": "terraform.tfstate"})
+	if err != nil {
+		t.Fatalf("terraform-state plugin failed: %v", err)
+	}
+	if len(frag.Entities) != 2 || len(frag.Edges) != 1 {
+		t.Fatalf("expected 2 entities and 1 depends_on edge, got entities=%+v edges=%+v", frag.Entities, frag.Edges)
+	}
+	if errs := model.ValidateFragment(frag); len(errs) != 0 {
+		t.Fatalf("invalid fragment from terraform-state plugin: %v", errs)
+	}
+}

@@ -262,3 +262,28 @@ func TestKubernetesCNPGUsesInstanceNames(t *testing.T) {
 		t.Fatalf("expected non-contiguous CNPG instances pg-1 and pg-3, got %+v", frag.Entities)
 	}
 }
+
+func TestRunLocalOrSSHRejectsDashAndPassesSeparator(t *testing.T) {
+	_, err := RunLocalOrSSH(context.Background(), mockRunner{}, "-oProxyCommand=id", "hostname")
+	if err == nil {
+		t.Fatal("expected ssh target starting with '-' to be rejected")
+	}
+	var gotArgs []string
+	_, err = RunLocalOrSSH(context.Background(), mockRunner{fn: func(_ string, args ...string) ([]byte, error) {
+		gotArgs = append([]string(nil), args...)
+		return []byte("ok"), nil
+	}}, "user@10.0.0.10", "hostname")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	sepIdx := -1
+	for i, a := range gotArgs {
+		if a == "--" {
+			sepIdx = i
+			break
+		}
+	}
+	if sepIdx < 0 || sepIdx+1 >= len(gotArgs) || gotArgs[sepIdx+1] != "user@10.0.0.10" {
+		t.Fatalf("expected '--' immediately before ssh target, got args=%v", gotArgs)
+	}
+}

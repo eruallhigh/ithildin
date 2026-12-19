@@ -4,24 +4,31 @@ import (
 	"fmt"
 	"reflect"
 	"sort"
+	"strconv"
 	"strings"
+	"time"
 
 	"github.com/eruallhigh/ithildin/internal/model"
 )
 
+const DefaultMaxObservedAge = 24 * time.Hour
+
 // MergedGraph combines declared intent with live observed state and drift findings.
 type MergedGraph struct {
-	Entities   map[string]*model.Entity
-	Edges      []model.Edge
-	Guardrails []model.Guardrail
-	Runbooks   map[string]model.Runbook
-	Drift      []model.DriftFinding
-	HasObs     bool
+	Entities       map[string]*model.Entity
+	Edges          []model.Edge
+	Guardrails     []model.Guardrail
+	Runbooks       map[string]model.Runbook
+	Drift          []model.DriftFinding
+	HasObs         bool
+	ObservedAt     string
+	MaxObservedAge time.Duration
 
 	outgoing       map[string][]model.Edge
 	incoming       map[string][]model.Edge
 	sortedEntities []*model.Entity
 	spofCache      *model.SPOFReport
+	nowFn          func() time.Time
 }
 
 // Reconcile merges an IntentDocument and optional ObservedState using default drift rules.
@@ -32,10 +39,16 @@ func Reconcile(intent *model.IntentDocument, observed *model.ObservedState) *Mer
 // ReconcileWithConfig merges an IntentDocument and optional ObservedState, applying DriftConfig filters.
 func ReconcileWithConfig(intent *model.IntentDocument, observed *model.ObservedState, driftCfg *model.DriftConfig) *MergedGraph {
 	g := &MergedGraph{
-		Entities: make(map[string]*model.Entity),
-		Runbooks: make(map[string]model.Runbook),
-		outgoing: make(map[string][]model.Edge),
-		incoming: make(map[string][]model.Edge),
+		Entities:       make(map[string]*model.Entity),
+		Runbooks:       make(map[string]model.Runbook),
+		MaxObservedAge: DefaultMaxObservedAge,
+		outgoing:       make(map[string][]model.Edge),
+		incoming:       make(map[string][]model.Edge),
+	}
+	if driftCfg != nil && strings.TrimSpace(driftCfg.MaxObservedAge) != "" {
+		if d, err := ParseDurationExt(driftCfg.MaxObservedAge); err == nil && d > 0 {
+			g.MaxObservedAge = d
+		}
 	}
 
 	declaredMap := make(map[string]model.Entity)
@@ -62,7 +75,22 @@ func ReconcileWithConfig(intent *model.IntentDocument, observed *model.ObservedS
 	observedKinds := make(map[model.EntityKind]bool)
 	if observed != nil && len(observed.Fragments) > 0 {
 		g.HasObs = true
+		var newestObs time.Time
+		trackTS := func(raw string) {
+			raw = strings.TrimSpace(raw)
+			if raw == "" {
+				return
+			}
+			if t, err := time.Parse(time.RFC3339, raw); err == nil {
+				if newestObs.IsZero() || t.After(newestObs) {
+					newestObs = t
+					g.ObservedAt = t.UTC().Format(time.RFC3339)
+				}
+			}
+		}
+		trackTS(observed.CollectedAt)
 		for _, frag := range observed.Fragments {
+			trackTS(frag.CollectedAt)
 			if frag.Collector != "" {
 				collectorsRan[frag.Collector] = true
 			}
@@ -77,8 +105,8 @@ func ReconcileWithConfig(intent *model.IntentDocument, observed *model.ObservedS
 					copyEnt.Status = model.StatusHealthy
 				}
 				if existing, ok := observedMap[copyEnt.ID]; ok {
-					// Merge observed attributes when multiple collectors report the same entity.
-					merged := mergeEntityValues(existing, copyEnt)
+					// When multiple live collectors report the same entity, merge with worst-status and unioned addresses/tags.
+					merged := mergeObservedEntities(existing, copyEnt)
 					merged.Observed = true
 					observedMap[copyEnt.ID] = merged
 				} else {
@@ -123,8 +151,10 @@ func ReconcileWithConfig(intent *model.IntentDocument, observed *model.ObservedS
 			continue
 		}
 
-		// Merge observed state into entity record (observed status & attributes overlay declared).
-		merged := mergeEntityValues(decl, obs)
+		// Reconcile declared intent with live observation: declared metadata/addresses remain canonical
+		// (divergences are recorded in Drift), live status updates from observation, tags union, and
+		// observed-only attributes fill gaps not specified in intent.
+		merged := mergeDeclaredWithObserved(decl, obs)
 		merged.Declared = true
 		merged.Observed = true
 		g.Entities[id] = &merged
@@ -357,60 +387,149 @@ func statusRank(s model.EntityStatus) int {
 	}
 }
 
-func mergeEntityValues(base, overlay model.Entity) model.Entity {
-	out := cloneEntity(base)
-	if overlay.Name != "" && out.Name == "" {
-		out.Name = overlay.Name
+// mergeObservedEntities combines two observations of the same entity from different live collectors.
+// Worst reported status wins; addresses and tags are unioned/deduplicated; attributes fill gaps.
+func mergeObservedEntities(existing, incoming model.Entity) model.Entity {
+	out := cloneEntity(existing)
+	if incoming.Name != "" && out.Name == "" {
+		out.Name = incoming.Name
 	}
-	if overlay.Layer != "" && out.Layer == "" {
-		out.Layer = overlay.Layer
+	if incoming.Layer != "" && out.Layer == "" {
+		out.Layer = incoming.Layer
 	}
-	if overlay.Description != "" && out.Description == "" {
-		out.Description = overlay.Description
+	if incoming.Description != "" && out.Description == "" {
+		out.Description = incoming.Description
 	}
-	if overlay.Status != "" && overlay.Status != model.StatusUnknown {
-		if out.Observed && overlay.Observed {
-			// Among multiple live collectors, the worst reported status wins.
-			if statusRank(overlay.Status) > statusRank(out.Status) {
-				out.Status = overlay.Status
-			}
-		} else {
-			out.Status = overlay.Status
+	if incoming.Status != "" && incoming.Status != model.StatusUnknown {
+		if statusRank(incoming.Status) > statusRank(out.Status) {
+			out.Status = incoming.Status
 		}
 	}
-	if len(overlay.Addresses) > 0 && len(out.Addresses) == 0 {
-		out.Addresses = append([]string(nil), overlay.Addresses...)
+	if len(incoming.Addresses) > 0 {
+		out.Addresses = unionSortedStrings(out.Addresses, incoming.Addresses)
 	}
-	if overlay.Quorum != nil && out.Quorum == nil {
-		q := *overlay.Quorum
+	if incoming.Quorum != nil && out.Quorum == nil {
+		q := *incoming.Quorum
 		out.Quorum = &q
 	}
-	if len(overlay.Attributes) > 0 {
+	if len(incoming.Attributes) > 0 {
 		if out.Attributes == nil {
-			out.Attributes = make(map[string]any, len(overlay.Attributes))
+			out.Attributes = make(map[string]any, len(incoming.Attributes))
 		}
-		for k, v := range overlay.Attributes {
+		for k, v := range incoming.Attributes {
 			if _, exists := out.Attributes[k]; !exists {
 				out.Attributes[k] = v
 			}
 		}
 	}
-	if len(overlay.Tags) > 0 {
-		tagSet := make(map[string]bool, len(out.Tags)+len(overlay.Tags))
-		for _, t := range out.Tags {
-			tagSet[t] = true
-		}
-		for _, t := range overlay.Tags {
-			tagSet[t] = true
-		}
-		tags := make([]string, 0, len(tagSet))
-		for t := range tagSet {
-			tags = append(tags, t)
-		}
-		sort.Strings(tags)
-		out.Tags = tags
+	if len(incoming.Tags) > 0 {
+		out.Tags = unionSortedStrings(out.Tags, incoming.Tags)
 	}
 	return out
+}
+
+// mergeDeclaredWithObserved preserves canonical declared intent (name, layer, description, addresses,
+// quorum, and declared attribute keys) while applying live observed status, unioning tags, and
+// supplementing missing fields/attributes from observed state.
+func mergeDeclaredWithObserved(decl, obs model.Entity) model.Entity {
+	out := cloneEntity(decl)
+	if obs.Name != "" && out.Name == "" {
+		out.Name = obs.Name
+	}
+	if obs.Layer != "" && out.Layer == "" {
+		out.Layer = obs.Layer
+	}
+	if obs.Description != "" && out.Description == "" {
+		out.Description = obs.Description
+	}
+	if obs.Status != "" && obs.Status != model.StatusUnknown {
+		out.Status = obs.Status
+	}
+	if len(obs.Addresses) > 0 && len(out.Addresses) == 0 {
+		out.Addresses = append([]string(nil), obs.Addresses...)
+	}
+	if obs.Quorum != nil && out.Quorum == nil {
+		q := *obs.Quorum
+		out.Quorum = &q
+	}
+	if len(obs.Attributes) > 0 {
+		if out.Attributes == nil {
+			out.Attributes = make(map[string]any, len(obs.Attributes))
+		}
+		for k, v := range obs.Attributes {
+			if _, exists := out.Attributes[k]; !exists {
+				out.Attributes[k] = v
+			}
+		}
+	}
+	if len(obs.Tags) > 0 {
+		out.Tags = unionSortedStrings(out.Tags, obs.Tags)
+	}
+	return out
+}
+
+func unionSortedStrings(a, b []string) []string {
+	set := make(map[string]bool, len(a)+len(b))
+	for _, s := range a {
+		if s != "" {
+			set[s] = true
+		}
+	}
+	for _, s := range b {
+		if s != "" {
+			set[s] = true
+		}
+	}
+	out := make([]string, 0, len(set))
+	for s := range set {
+		out = append(out, s)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// ParseDurationExt parses Go durations (e.g. "12h", "30m") as well as day suffixes (e.g. "7d").
+func ParseDurationExt(s string) (time.Duration, error) {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return 0, fmt.Errorf("empty duration")
+	}
+	if strings.HasSuffix(s, "d") || strings.HasSuffix(s, "D") {
+		num := strings.TrimSpace(s[:len(s)-1])
+		days, err := strconv.ParseFloat(num, 64)
+		if err != nil || days <= 0 {
+			return 0, fmt.Errorf("invalid duration %q", s)
+		}
+		return time.Duration(days * float64(24*time.Hour)), nil
+	}
+	d, err := time.ParseDuration(s)
+	if err != nil || d <= 0 {
+		return 0, fmt.Errorf("invalid duration %q", s)
+	}
+	return d, nil
+}
+
+func formatCompactAge(d time.Duration) string {
+	if d < 0 {
+		d = 0
+	}
+	if d < time.Minute {
+		return fmt.Sprintf("%ds", int(d.Seconds()))
+	}
+	if d < time.Hour {
+		return fmt.Sprintf("%dm", int(d.Minutes()))
+	}
+	if d < 48*time.Hour {
+		return fmt.Sprintf("%dh", int(d.Hours()))
+	}
+	return fmt.Sprintf("%dd", int(d.Hours()/24))
+}
+
+func (g *MergedGraph) now() time.Time {
+	if g.nowFn != nil {
+		return g.nowFn()
+	}
+	return time.Now()
 }
 
 func cloneEntity(e model.Entity) model.Entity {

@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/eruallhigh/ithildin/internal/model"
 )
@@ -13,6 +14,9 @@ type GraphSummary struct {
 	EntityCount    int            `json:"entity_count"`
 	EdgeCount      int            `json:"edge_count"`
 	HasObserved    bool           `json:"has_observed"`
+	ObservedAt     string         `json:"observed_at,omitempty"`
+	ObservedAge    string         `json:"observed_age,omitempty"`
+	ObservedStale  bool           `json:"observed_stale,omitempty"`
 	ByKind         map[string]int `json:"by_kind"`
 	ByLayer        map[string]int `json:"by_layer"`
 	Clusters       []ClusterBrief `json:"clusters,omitempty"`
@@ -65,11 +69,23 @@ func (g *MergedGraph) Summary() GraphSummary {
 		EntityCount:    len(g.Entities),
 		EdgeCount:      len(g.Edges),
 		HasObserved:    g.HasObs,
+		ObservedAt:     g.ObservedAt,
 		ByKind:         make(map[string]int),
 		ByLayer:        make(map[string]int),
 		DriftCounts:    make(map[string]int),
 		GuardrailCount: len(g.Guardrails),
 		RunbookCount:   len(g.Runbooks),
+	}
+	if g.HasObs && g.ObservedAt != "" {
+		if t, err := time.Parse(time.RFC3339, g.ObservedAt); err == nil {
+			age := g.now().Sub(t)
+			s.ObservedAge = formatCompactAge(age)
+			maxAge := g.MaxObservedAge
+			if maxAge <= 0 {
+				maxAge = DefaultMaxObservedAge
+			}
+			s.ObservedStale = age > maxAge
+		}
 	}
 
 	for _, e := range g.SortedEntities() {

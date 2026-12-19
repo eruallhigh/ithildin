@@ -112,7 +112,8 @@
               "type": { "type": "string" },
               "target": { "type": "string" },
               "command": { "type": "string" },
-              "message": { "type": "string" }
+              "message": { "type": "string" },
+              "max_age": { "type": "string" }
             }
           }
         }

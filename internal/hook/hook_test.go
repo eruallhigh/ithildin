@@ -98,8 +98,18 @@ func TestEvaluateCommand(t *testing.T) {
 		{"qm stop by vmid warns", "ssh root@10.10.0.11 qm stop 100", false, "WARN", false},
 		{"qm stop by vmid blocked in strict", "ssh root@10.10.0.11 qm stop 100", true, "WARN", true},
 		{"read-only kubectl allowed", "kubectl get pods -A", false, "PASS", false},
+		{"redirection ampersand allowed", "kubectl get pods 2>&1", false, "PASS", false},
 		{"sanctioned wrapper script allowed", "./scripts/node-maintenance.sh prepare-shutdown k8s-1", false, "PASS", false},
 		{"echo mention allowed", "echo 'ssh root@10.10.0.20 reboot'", false, "PASS", false},
+		{"single-quoted subst mention allowed", "echo '$(ssh root@10.10.0.20 reboot)'", false, "PASS", false},
+		{"piped echo to zpool destroy blocked", "echo y | zpool destroy nas-pool", false, "BLOCK", true},
+		{"piped yes to ssh reboot blocked", "yes | ssh root@10.10.0.20 reboot", false, "BLOCK", true},
+		{"backgrounded disruptive command blocked", "kubectl get pods & ssh root@10.10.0.20 reboot", false, "BLOCK", true},
+		{"bash -c drain blocked", `bash -c "kubectl drain k8s-1"`, false, "BLOCK", true},
+		{"sh -lc ssh reboot blocked", `sh -lc 'ssh root@10.10.0.20 reboot'`, false, "BLOCK", true},
+		{"command subst dollar paren blocked", "echo $(ssh root@10.10.0.20 reboot)", false, "BLOCK", true},
+		{"double-quoted command subst blocked", `echo "$(zpool destroy nas-pool)"`, false, "BLOCK", true},
+		{"backtick command subst blocked", "echo `kubectl drain k8s-1`", false, "BLOCK", true},
 	}
 
 	for _, tc := range cases {

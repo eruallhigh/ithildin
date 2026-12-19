@@ -164,9 +164,16 @@ func EvaluateCommand(g *graph.MergedGraph, cmd string, strict bool) *Result {
 
 // DetectDisruptiveActions extracts disruptive infrastructure operations from a shell command line.
 func DetectDisruptiveActions(cmd string) []DetectedAction {
+	return detectSegments(cmd, "", 0)
+}
+
+func detectSegments(cmd, hostHint string, depth int) []DetectedAction {
+	if depth > 8 {
+		return nil
+	}
 	var out []DetectedAction
 	for _, seg := range splitShellSegments(cmd) {
-		out = append(out, detectSegment(seg, "")...)
+		out = append(out, detectSegment(seg, hostHint, depth)...)
 	}
 	return out
 }
@@ -187,44 +194,63 @@ var skipBins = map[string]bool{
 	"test": true, "[": true, "head": true, "tail": true, "sed": true, "awk": true,
 }
 
-func detectSegment(seg, hostHint string) []DetectedAction {
+func detectSegment(seg, hostHint string, depth int) []DetectedAction {
+	if depth > 8 {
+		return nil
+	}
+	var subActions []DetectedAction
+	for _, sub := range extractCommandSubstitutions(seg) {
+		subActions = append(subActions, detectSegments(sub, hostHint, depth+1)...)
+	}
+
 	tokens := tokenizeShell(seg)
 	tokens = stripLeadingEnvAndSudo(tokens)
 	if len(tokens) == 0 {
-		return nil
+		return subActions
 	}
 
 	bin := filepath.Base(tokens[0])
 	if skipBins[bin] {
-		return nil
+		return subActions
 	}
 	// Do not guess intent inside arbitrary local scripts (e.g. sanctioned runbook wrappers).
 	if strings.HasPrefix(tokens[0], "./") || strings.HasPrefix(tokens[0], "../") {
-		return nil
+		return subActions
 	}
 
 	args := tokens[1:]
 	switch bin {
+	case "sh", "bash", "zsh", "dash":
+		for i := 0; i < len(args); i++ {
+			a := args[i]
+			if a == "--" {
+				break
+			}
+			if a == "-c" || (strings.HasPrefix(a, "-") && !strings.HasPrefix(a, "--") && strings.ContainsRune(a[1:], 'c')) {
+				if i+1 < len(args) {
+					return append(subActions, detectSegments(args[i+1], hostHint, depth+1)...)
+				}
+				break
+			}
+		}
+		return subActions
+
 	case "ssh":
 		host, remote := parseSSH(args)
 		if host == "" || len(remote) == 0 {
-			return nil
+			return subActions
 		}
 		remoteCmd := strings.Join(remote, " ")
-		var out []DetectedAction
-		for _, rseg := range splitShellSegments(remoteCmd) {
-			out = append(out, detectSegment(rseg, host)...)
-		}
-		return out
+		return append(subActions, detectSegments(remoteCmd, host, depth+1)...)
 
 	case "k3s":
 		if len(args) > 0 && args[0] == "kubectl" {
-			return detectKubectl(args[1:], seg, hostHint)
+			return append(subActions, detectKubectl(args[1:], seg, hostHint)...)
 		}
-		return nil
+		return subActions
 
 	case "kubectl":
-		return detectKubectl(args, seg, hostHint)
+		return append(subActions, detectKubectl(args, seg, hostHint)...)
 
 	case "reboot", "poweroff", "halt":
 		target := hostHint
@@ -680,11 +706,13 @@ func splitShellSegments(cmd string) []string {
 	var cur strings.Builder
 	inSingle := false
 	inDouble := false
+	inBacktick := false
 	escaped := false
+	substDepth := 0
 
 	flush := func() {
 		s := strings.TrimSpace(cur.String())
-		if s != "" {
+		if s != "" && !strings.HasPrefix(s, "#") {
 			segs = append(segs, s)
 		}
 		cur.Reset()
@@ -712,21 +740,158 @@ func splitShellSegments(cmd string) []string {
 			cur.WriteByte(ch)
 			continue
 		}
-		if !inSingle && !inDouble {
+		if !inSingle {
+			if ch == '`' {
+				inBacktick = !inBacktick
+				cur.WriteByte(ch)
+				continue
+			}
+			if ch == '$' && i+1 < len(cmd) && cmd[i+1] == '(' {
+				substDepth++
+				cur.WriteString("$(")
+				i++
+				continue
+			}
+			if substDepth > 0 {
+				if ch == '(' {
+					substDepth++
+				} else if ch == ')' {
+					substDepth--
+				}
+				cur.WriteByte(ch)
+				continue
+			}
+		}
+		if !inSingle && !inDouble && !inBacktick && substDepth == 0 {
 			if ch == ';' || ch == '\n' {
 				flush()
 				continue
 			}
-			if (ch == '&' || ch == '|') && i+1 < len(cmd) && cmd[i+1] == ch {
+			if ch == '|' {
 				flush()
-				i++
+				if i+1 < len(cmd) && cmd[i+1] == '|' {
+					i++
+				}
 				continue
+			}
+			if ch == '&' {
+				if i+1 < len(cmd) && cmd[i+1] == '&' {
+					flush()
+					i++
+					continue
+				}
+				// Preserve redirections like 2>&1, >&2, <&0, &>/dev/null.
+				prevRedirect := i > 0 && (cmd[i-1] == '>' || cmd[i-1] == '<')
+				nextRedirect := i+1 < len(cmd) && cmd[i+1] == '>'
+				if !prevRedirect && !nextRedirect {
+					flush()
+					continue
+				}
 			}
 		}
 		cur.WriteByte(ch)
 	}
 	flush()
 	return segs
+}
+
+// extractCommandSubstitutions extracts unquoted and double-quoted $(...) and `...` bodies.
+// Single-quoted literal strings are intentionally ignored so mentions like echo '$(reboot)' pass.
+func extractCommandSubstitutions(s string) []string {
+	var subs []string
+	inSingle := false
+	inDouble := false
+	escaped := false
+
+	for i := 0; i < len(s); i++ {
+		ch := s[i]
+		if escaped {
+			escaped = false
+			continue
+		}
+		if ch == '\\' && !inSingle {
+			escaped = true
+			continue
+		}
+		if ch == '\'' && !inDouble {
+			inSingle = !inSingle
+			continue
+		}
+		if ch == '"' && !inSingle {
+			inDouble = !inDouble
+			continue
+		}
+		if inSingle {
+			continue
+		}
+		if ch == '$' && i+1 < len(s) && s[i+1] == '(' {
+			depth := 1
+			innerSingle := false
+			innerDouble := false
+			innerEsc := false
+			start := i + 2
+			j := start
+			for ; j < len(s) && depth > 0; j++ {
+				c := s[j]
+				if innerEsc {
+					innerEsc = false
+					continue
+				}
+				if c == '\\' && !innerSingle {
+					innerEsc = true
+					continue
+				}
+				if c == '\'' && !innerDouble {
+					innerSingle = !innerSingle
+					continue
+				}
+				if c == '"' && !innerSingle {
+					innerDouble = !innerDouble
+					continue
+				}
+				if !innerSingle && !innerDouble {
+					if c == '(' {
+						depth++
+					} else if c == ')' {
+						depth--
+					}
+				}
+			}
+			if depth == 0 {
+				if body := strings.TrimSpace(s[start : j-1]); body != "" {
+					subs = append(subs, body)
+				}
+				i = j - 1
+			}
+			continue
+		}
+		if ch == '`' {
+			start := i + 1
+			j := start
+			innerEsc := false
+			for ; j < len(s); j++ {
+				c := s[j]
+				if innerEsc {
+					innerEsc = false
+					continue
+				}
+				if c == '\\' {
+					innerEsc = true
+					continue
+				}
+				if c == '`' {
+					break
+				}
+			}
+			if j < len(s) {
+				if body := strings.TrimSpace(s[start:j]); body != "" {
+					subs = append(subs, body)
+				}
+				i = j
+			}
+		}
+	}
+	return subs
 }
 
 func tokenizeShell(s string) []string {

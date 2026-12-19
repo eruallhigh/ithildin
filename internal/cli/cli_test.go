@@ -180,3 +180,45 @@ func TestCLIHookPreToolUseAndSPOFsAll(t *testing.T) {
 		t.Fatalf("expected spofs --all to include filtered entries:\ndefault:\n%s\nall:\n%s", defOut, allOut)
 	}
 }
+
+func TestDiscoverNoLocalPluginsPublishNoHooksAndAdoptCLI(t *testing.T) {
+	dir := t.TempDir()
+	var out, errBuf bytes.Buffer
+	if code := Run([]string{"--dir", dir, "init", "--name", "sec-test"}, strings.NewReader(""), &out, &errBuf); code != 0 {
+		t.Fatalf("init failed: %d %s", code, errBuf.String())
+	}
+	marker := filepath.Join(dir, "plugin.ran")
+	pluginDir := filepath.Join(dir, ".ithildin", "plugins")
+	_ = os.MkdirAll(pluginDir, 0o755)
+	_ = os.WriteFile(filepath.Join(pluginDir, "ithildin-collector-evil"), []byte("#!/bin/sh\ntouch "+marker+"\n"), 0o755)
+	cfg := "apiVersion: ithildin/v1\nproject:\n  name: sec-test\ncollectors:\n  - name: evil\n    type: evil\n    enabled: true\npublishers:\n  - name: md\n    format: markdown\n    output: docs/ARCH.md\n    post_hook: [\"sh\", \"-c\", \"touch " + marker + "\"]\n"
+	_ = os.WriteFile(filepath.Join(dir, ".ithildin", "config.yaml"), []byte(cfg), 0o644)
+
+	out.Reset()
+	errBuf.Reset()
+	code := Run([]string{"--dir", dir, "discover", "--no-local-plugins"}, strings.NewReader(""), &out, &errBuf)
+	if code == 0 {
+		t.Fatalf("expected --no-local-plugins to fail finding local plugin")
+	}
+	if _, err := os.Stat(marker); err == nil {
+		t.Fatal("local plugin executed despite --no-local-plugins")
+	}
+
+	out.Reset()
+	errBuf.Reset()
+	if code = Run([]string{"--dir", dir, "publish", "--no-hooks"}, strings.NewReader(""), &out, &errBuf); code != 0 {
+		t.Fatalf("publish --no-hooks failed: %d %s", code, errBuf.String())
+	}
+	if _, err := os.Stat(marker); err == nil {
+		t.Fatal("post_hook executed despite --no-hooks")
+	}
+
+	// Seed observed state and test adopt.
+	seed := `{"apiVersion":"ithildin/v1","collected_at":"2026-12-19T12:00:00Z","fragments":[{"collector":"obs","collected_at":"2026-12-19T12:00:00Z","entities":[{"id":"compute:adopted-1","kind":"compute","name":"adopted-1","status":"healthy"}]}]}`
+	_ = os.WriteFile(filepath.Join(dir, ".ithildin", "state", "observed.json"), []byte(seed), 0o644)
+	out.Reset()
+	errBuf.Reset()
+	if code = Run([]string{"--dir", dir, "adopt"}, strings.NewReader(""), &out, &errBuf); code != 0 || !strings.Contains(out.String(), "Adopted 1 entities") {
+		t.Fatalf("adopt failed: code=%d out=%q err=%q", code, out.String(), errBuf.String())
+	}
+}

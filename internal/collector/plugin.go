@@ -39,16 +39,32 @@ type ExternalPluginCollector struct {
 	timeout    time.Duration
 }
 
+// RunOptions controls collector execution safety settings.
+type RunOptions struct {
+	AllowLocalPlugins bool
+}
+
 // ResolvePlugin locates ithildin-collector-<type> in .ithildin/plugins/ first, then $PATH.
 func ResolvePlugin(rootDir, pluginType string) (string, error) {
+	return ResolvePluginWithOptions(rootDir, pluginType, true)
+}
+
+// ResolvePluginWithOptions locates ithildin-collector-<type>, skipping repo-local .ithildin/plugins/
+// when allowLocal is false (for safely running against untrusted repositories).
+func ResolvePluginWithOptions(rootDir, pluginType string, allowLocal bool) (string, error) {
 	binName := "ithildin-collector-" + pluginType
-	localPath := filepath.Join(rootDir, ".ithildin", "plugins", binName)
-	if info, err := os.Stat(localPath); err == nil && !info.IsDir() && info.Mode()&0o111 != 0 {
-		return localPath, nil
+	if allowLocal {
+		localPath := filepath.Join(rootDir, ".ithildin", "plugins", binName)
+		if info, err := os.Stat(localPath); err == nil && !info.IsDir() && info.Mode()&0o111 != 0 {
+			return localPath, nil
+		}
 	}
 	pathBin, err := exec.LookPath(binName)
 	if err != nil {
-		return "", fmt.Errorf("collector plugin %q not found in .ithildin/plugins/ or $PATH", binName)
+		if allowLocal {
+			return "", fmt.Errorf("collector plugin %q not found in .ithildin/plugins/ or $PATH", binName)
+		}
+		return "", fmt.Errorf("collector plugin %q not found in $PATH (local plugins disabled)", binName)
 	}
 	return pathBin, nil
 }
@@ -111,6 +127,11 @@ func (p *ExternalPluginCollector) Collect(ctx context.Context, target map[string
 // RunAll executes all enabled collectors concurrently (or only filterName if non-empty)
 // and returns a deterministic ObservedState.
 func RunAll(ctx context.Context, cfg *model.Config, rootDir, filterName string) (*model.ObservedState, []error) {
+	return RunAllWithOptions(ctx, cfg, rootDir, filterName, RunOptions{AllowLocalPlugins: true})
+}
+
+// RunAllWithOptions executes enabled collectors (or filterName) with explicit safety options.
+func RunAllWithOptions(ctx context.Context, cfg *model.Config, rootDir, filterName string, opts RunOptions) (*model.ObservedState, []error) {
 	type job struct {
 		cfg model.CollectorConfig
 		col Collector
@@ -141,7 +162,7 @@ func RunAll(ctx context.Context, cfg *model.Config, rootDir, filterName string) 
 		case "docker":
 			jobs = append(jobs, job{cfg: cc, col: NewDockerCollector(cc.Name, nil)})
 		default:
-			binPath, err := ResolvePlugin(rootDir, cc.Type)
+			binPath, err := ResolvePluginWithOptions(rootDir, cc.Type, opts.AllowLocalPlugins)
 			if err != nil {
 				initErrs = append(initErrs, fmt.Errorf("collector %q: %w", cc.Name, err))
 				continue

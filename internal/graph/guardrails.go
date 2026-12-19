@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/eruallhigh/ithildin/internal/model"
 )
@@ -247,6 +248,51 @@ func (g *MergedGraph) evaluateCheck(chk model.PreflightCheck, target *model.Enti
 			Target:  target.ID,
 			Status:  "PASS",
 			Message: "no active missing/degraded drift on target",
+		}
+
+	case "fresh_observation":
+		maxAge := g.MaxObservedAge
+		if maxAge <= 0 {
+			maxAge = DefaultMaxObservedAge
+		}
+		if strings.TrimSpace(chk.MaxAge) != "" {
+			if d, err := ParseDurationExt(chk.MaxAge); err == nil && d > 0 {
+				maxAge = d
+			} else {
+				return model.CheckResult{
+					Type:    chk.Type,
+					Status:  "WARN",
+					Message: fmt.Sprintf("invalid max_age %q on fresh_observation check", chk.MaxAge),
+				}
+			}
+		}
+		if !g.HasObs || g.ObservedAt == "" {
+			return model.CheckResult{
+				Type:    chk.Type,
+				Status:  "WARN",
+				Message: "no valid observed_at timestamp; run 'ithildin discover' before proceeding",
+			}
+		}
+		t, err := time.Parse(time.RFC3339, g.ObservedAt)
+		if err != nil {
+			return model.CheckResult{
+				Type:    chk.Type,
+				Status:  "WARN",
+				Message: fmt.Sprintf("unparseable observed_at %q; run 'ithildin discover'", g.ObservedAt),
+			}
+		}
+		age := g.now().Sub(t)
+		if age > maxAge {
+			return model.CheckResult{
+				Type:    chk.Type,
+				Status:  "WARN",
+				Message: fmt.Sprintf("observed state is stale (%s old, max %s); run 'ithildin discover'", formatCompactAge(age), formatCompactAge(maxAge)),
+			}
+		}
+		return model.CheckResult{
+			Type:    chk.Type,
+			Status:  "PASS",
+			Message: fmt.Sprintf("observed state is fresh (%s old, max %s)", formatCompactAge(age), formatCompactAge(maxAge)),
 		}
 
 	case "custom_cmd":

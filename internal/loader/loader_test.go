@@ -69,3 +69,45 @@ func TestStrictYAMLRejectsUnknownFields(t *testing.T) {
 		t.Fatal("expected LoadProject to reject unknown YAML field 'critcality'")
 	}
 }
+
+func TestAdoptObserved(t *testing.T) {
+	dir := t.TempDir()
+	if err := InitProject(dir, "adopt-demo"); err != nil {
+		t.Fatalf("InitProject failed: %v", err)
+	}
+	proj, err := LoadProject(dir, false)
+	if err != nil {
+		t.Fatalf("LoadProject failed: %v", err)
+	}
+	obs := &model.ObservedState{
+		APIVersion:  model.SchemaVersion,
+		CollectedAt: "2026-12-19T12:00:00Z",
+		Fragments: []model.GraphFragment{{
+			Collector:   "k8s",
+			CollectedAt: "2026-12-19T12:00:00Z",
+			Entities: []model.Entity{
+				{ID: "host:app-1", Kind: model.KindHost, Name: "Primary App Host", Status: model.StatusHealthy}, // already declared
+				{ID: "compute:node-a", Kind: model.KindCompute, Name: "node-a", Addresses: []string{"10.0.0.50"}, Status: model.StatusHealthy},
+				{ID: "code:ignored", Kind: model.KindCodeUnit, Name: "ignored"},
+			},
+			Edges: []model.Edge{
+				{From: "compute:node-a", To: "host:app-1", Kind: model.EdgeDependsOn},
+			},
+		}},
+	}
+	res, err := AdoptObserved(proj.MetaDir, proj.Intent, obs, &proj.Config.Drift, "", false)
+	if err != nil {
+		t.Fatalf("AdoptObserved failed: %v", err)
+	}
+	if res.AddedEntities != 1 || res.AddedEdges != 1 {
+		t.Fatalf("expected 1 adopted entity and 1 edge, got %+v", res)
+	}
+	// Reloading must validate cleanly (strict YAML included).
+	reloaded, err := LoadProject(dir, false)
+	if err != nil {
+		t.Fatalf("reload after adopt failed: %v", err)
+	}
+	if errs := model.ValidateIntent(reloaded.Intent); len(errs) != 0 {
+		t.Fatalf("adopted intent invalid: %v", errs)
+	}
+}

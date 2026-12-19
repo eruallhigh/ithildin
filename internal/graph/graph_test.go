@@ -580,3 +580,128 @@ func TestRoutesToKindGroupedTiers(t *testing.T) {
 		}
 	}
 }
+
+func TestPreDownRuntimeAndRoutingPeersCauseOutage(t *testing.T) {
+	intent := &model.IntentDocument{
+		APIVersion: model.SchemaVersion,
+		Entities: []model.Entity{
+			{ID: "compute:n1", Kind: model.KindCompute, Name: "n1"},
+			{ID: "compute:n2", Kind: model.KindCompute, Name: "n2"},
+			{ID: "wl:ha", Kind: model.KindWorkload, Name: "ha", Criticality: model.CriticalityCritical},
+			{ID: "vip:lb", Kind: model.KindVIP, Name: "lb", Criticality: model.CriticalityCritical},
+			{ID: "wl:b1", Kind: model.KindWorkload, Name: "b1"},
+			{ID: "wl:b2", Kind: model.KindWorkload, Name: "b2"},
+			{ID: "code:other", Kind: model.KindCodeUnit, Name: "other"},
+		},
+		Edges: []model.Edge{
+			{From: "wl:ha", To: "compute:n1", Kind: model.EdgeRunsOn},
+			{From: "wl:ha", To: "compute:n2", Kind: model.EdgeRunsOn},
+			{From: "vip:lb", To: "wl:b1", Kind: model.EdgeRoutesTo},
+			{From: "vip:lb", To: "wl:b2", Kind: model.EdgeRoutesTo},
+		},
+	}
+	obs := &model.ObservedState{
+		Fragments: []model.GraphFragment{{
+			Collector: "obs",
+			Entities: []model.Entity{
+				{ID: "compute:n2", Kind: model.KindCompute, Name: "n2", Status: model.StatusDown},
+				{ID: "wl:b2", Kind: model.KindWorkload, Name: "b2", Status: model.StatusStopped},
+			},
+		}},
+	}
+	g := Reconcile(intent, obs)
+
+	// Unrelated entity remains SAFE.
+	rOther, _ := g.AnalyzeImpact("code:other", "failure")
+	if rOther.OverallSeverity != model.ImpactSafe {
+		t.Fatalf("expected unrelated code:other to stay SAFE, got %s", rOther.OverallSeverity)
+	}
+
+	// Draining remaining healthy node n1 causes OUTAGE on wl:ha.
+	rn1, _ := g.AnalyzeImpact("compute:n1", "drain")
+	if len(rn1.Direct) != 1 || rn1.Direct[0].EntityID != "wl:ha" || rn1.Direct[0].Severity != model.ImpactOutage {
+		t.Fatalf("expected OUTAGE on wl:ha when n2 is pre-down and n1 drains, got %+v", rn1.Direct)
+	}
+
+	// Failing remaining healthy backend b1 causes OUTAGE on vip:lb.
+	rb1, _ := g.AnalyzeImpact("wl:b1", "failure")
+	if len(rb1.Direct) != 1 || rb1.Direct[0].EntityID != "vip:lb" || rb1.Direct[0].Severity != model.ImpactOutage {
+		t.Fatalf("expected OUTAGE on vip:lb when b2 is pre-stopped and b1 fails, got %+v", rb1.Direct)
+	}
+}
+
+func TestManualReplicationFailoverDoesNotMaskOutage(t *testing.T) {
+	intent := &model.IntentDocument{
+		APIVersion: model.SchemaVersion,
+		Entities: []model.Entity{
+			{ID: "db:primary", Kind: model.KindDatabase, Name: "primary", Criticality: model.CriticalityCritical},
+			{ID: "db:async", Kind: model.KindDatabase, Name: "async"},
+			{ID: "wl:app", Kind: model.KindWorkload, Name: "app", Criticality: model.CriticalityCritical},
+		},
+		Edges: []model.Edge{
+			{From: "db:primary", To: "db:async", Kind: model.EdgeReplicatesTo, Attributes: map[string]any{"failover": "manual"}},
+			{From: "wl:app", To: "db:primary", Kind: model.EdgeDependsOn},
+		},
+		Guardrails: []model.Guardrail{
+			{
+				ID:        "gr:db",
+				Name:      "Require HA peer",
+				Severity:  "block",
+				AppliesTo: model.GuardrailSelector{EntityIDs: []string{"db:primary"}},
+				Actions:   []string{"reboot"},
+				Message:   "Must have automatic failover peer.",
+				Checks:    []model.PreflightCheck{{Type: "peer_healthy", Target: "db:primary"}},
+			},
+		},
+	}
+	g := Reconcile(intent, nil)
+
+	rep, _ := g.AnalyzeImpact("db:primary", "failure")
+	if len(rep.Direct) != 1 || rep.Direct[0].EntityID != "wl:app" || rep.Direct[0].Severity != model.ImpactOutage {
+		t.Fatalf("expected manual/async replica NOT to mask hard dependency OUTAGE, got %+v", rep.Direct)
+	}
+	pf, _ := g.EvaluatePreflight("db:primary", "reboot")
+	if pf.Decision != "BLOCK" {
+		t.Fatalf("expected peer_healthy to BLOCK when only manual replica exists, got %s (%+v)", pf.Decision, pf.Guardrails)
+	}
+}
+
+func TestMergeObservedUnionsAddressesAndFreshObservation(t *testing.T) {
+	obs := &model.ObservedState{
+		APIVersion:  model.SchemaVersion,
+		CollectedAt: "2026-12-01T00:00:00Z",
+		Fragments: []model.GraphFragment{
+			{Collector: "c1", CollectedAt: "2026-12-01T00:00:00Z", Entities: []model.Entity{
+				{ID: "host:h1", Kind: model.KindHost, Name: "h1", Status: model.StatusHealthy, Addresses: []string{"10.0.0.10"}},
+			}},
+			{Collector: "c2", CollectedAt: "2026-12-01T00:00:00Z", Entities: []model.Entity{
+				{ID: "host:h1", Kind: model.KindHost, Name: "h1", Status: model.StatusHealthy, Addresses: []string{"100.64.0.10", "10.0.0.10"}},
+			}},
+		},
+	}
+	intent := &model.IntentDocument{
+		APIVersion: model.SchemaVersion,
+		Entities:   []model.Entity{{ID: "host:h1", Kind: model.KindHost, Name: "h1"}},
+		Guardrails: []model.Guardrail{{
+			ID:        "gr:fresh",
+			Name:      "Require fresh observation",
+			Severity:  "warn",
+			AppliesTo: model.GuardrailSelector{Kinds: []model.EntityKind{model.KindHost}},
+			Actions:   []string{"reboot"},
+			Message:   "Refresh state first.",
+			Checks:    []model.PreflightCheck{{Type: "fresh_observation", MaxAge: "24h"}},
+		}},
+	}
+	g := ReconcileWithConfig(intent, obs, &model.DriftConfig{MaxObservedAge: "7d"})
+	gotAddrs := g.Entities["host:h1"].Addresses
+	if len(gotAddrs) != 2 || gotAddrs[0] != "10.0.0.10" || gotAddrs[1] != "100.64.0.10" {
+		t.Fatalf("expected unioned deduplicated addresses across collectors, got %v", gotAddrs)
+	}
+	if s := g.Summary(); !s.ObservedStale || s.ObservedAt != "2026-12-01T00:00:00Z" {
+		t.Fatalf("expected stale summary, got %+v", s)
+	}
+	pf, _ := g.EvaluatePreflight("host:h1", "reboot")
+	if pf.Decision != "WARN" || len(pf.Guardrails) != 1 || pf.Guardrails[0].Checks[0].Status != "WARN" {
+		t.Fatalf("expected fresh_observation WARN on stale snapshot, got %+v", pf)
+	}
+}

@@ -6,6 +6,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"os"
 	"sort"
 	"strings"
 
@@ -65,7 +66,8 @@ func Run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		fs := flag.NewFlagSet("init", flag.ContinueOnError)
 		fs.SetOutput(stderr)
 		name := fs.String("name", "", "project name")
-		if err := fs.Parse(cmdArgs); err != nil {
+		fromObserved := fs.Bool("from-observed", false, "also generate .ithildin/intent/discovered.yaml from existing observed.json")
+		if err := fs.Parse(hoistFlags(fs, cmdArgs)); err != nil {
 			return 1
 		}
 		if err := loader.InitProject(dir, *name); err != nil {
@@ -73,6 +75,40 @@ func Run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 			return 1
 		}
 		fmt.Fprintf(stdout, "Initialized .ithildin/ in %s\n", dir)
+		if *fromObserved {
+			proj, err := loader.LoadProject(dir, false)
+			if err != nil {
+				fmt.Fprintf(stderr, "error: %v\n", err)
+				return 1
+			}
+			res, err := loader.AdoptObserved(proj.MetaDir, proj.Intent, proj.Observed, &proj.Config.Drift, "", false)
+			if err != nil {
+				fmt.Fprintf(stderr, "error: %v\n", err)
+				return 1
+			}
+			fmt.Fprintf(stdout, "Adopted %d entities, %d edges -> %s\n", res.AddedEntities, res.AddedEdges, res.OutputPath)
+		}
+		return 0
+
+	case "adopt":
+		fs := flag.NewFlagSet("adopt", flag.ContinueOnError)
+		fs.SetOutput(stderr)
+		outFile := fs.String("o", "", "output intent YAML path (default .ithildin/intent/discovered.yaml)")
+		force := fs.Bool("force", false, "overwrite output file if it already exists")
+		if err := fs.Parse(hoistFlags(fs, cmdArgs)); err != nil {
+			return 1
+		}
+		proj, err := loader.LoadProject(dir, !explicitDir)
+		if err != nil {
+			fmt.Fprintf(stderr, "error: %v\n", err)
+			return 1
+		}
+		res, err := loader.AdoptObserved(proj.MetaDir, proj.Intent, proj.Observed, &proj.Config.Drift, *outFile, *force)
+		if err != nil {
+			fmt.Fprintf(stderr, "error: %v\n", err)
+			return 1
+		}
+		fmt.Fprintf(stdout, "Adopted %d entities, %d edges -> %s\n", res.AddedEntities, res.AddedEdges, res.OutputPath)
 		return 0
 
 	case "validate":
@@ -96,7 +132,8 @@ func Run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		fs := flag.NewFlagSet("discover", flag.ContinueOnError)
 		fs.SetOutput(stderr)
 		colName := fs.String("collector", "", "run only a single named collector")
-		if err := fs.Parse(cmdArgs); err != nil {
+		noLocalPlugins := fs.Bool("no-local-plugins", os.Getenv("ITHILDIN_NO_LOCAL_PLUGINS") == "1", "refuse to execute plugins inside .ithildin/plugins/")
+		if err := fs.Parse(hoistFlags(fs, cmdArgs)); err != nil {
 			return 1
 		}
 		proj, err := loader.LoadProject(dir, !explicitDir)
@@ -104,7 +141,9 @@ func Run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 			fmt.Fprintf(stderr, "error: %v\n", err)
 			return 1
 		}
-		state, errs := collector.RunAll(context.Background(), proj.Config, proj.RootDir, *colName)
+		state, errs := collector.RunAllWithOptions(context.Background(), proj.Config, proj.RootDir, *colName, collector.RunOptions{
+			AllowLocalPlugins: !*noLocalPlugins,
+		})
 		for _, e := range errs {
 			fmt.Fprintf(stderr, "warning: %v\n", e)
 		}
@@ -172,7 +211,15 @@ func Run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 			return writeJSON(stdout, s)
 		}
 		fmt.Fprintf(stdout, "Project: %s\n", proj.Config.Project.Name)
-		fmt.Fprintf(stdout, "Entities: %d | Edges: %d | Observed: %v\n", s.EntityCount, s.EdgeCount, s.HasObserved)
+		obsLabel := fmt.Sprintf("%v", s.HasObserved)
+		if s.HasObserved && s.ObservedAge != "" {
+			if s.ObservedStale {
+				obsLabel = fmt.Sprintf("true (STALE: %s old, collected %s)", s.ObservedAge, s.ObservedAt)
+			} else {
+				obsLabel = fmt.Sprintf("true (age: %s)", s.ObservedAge)
+			}
+		}
+		fmt.Fprintf(stdout, "Entities: %d | Edges: %d | Observed: %s\n", s.EntityCount, s.EdgeCount, obsLabel)
 		fmt.Fprintf(stdout, "Drift findings: %d | SPOFs: %d | Guardrails: %d | Runbooks: %d\n",
 			len(g.Drift), s.SPOFCount, s.GuardrailCount, s.RunbookCount)
 		if len(s.Clusters) > 0 {
@@ -195,7 +242,7 @@ func Run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		status := fs.String("status", "", "filter by status")
 		search := fs.String("search", "", "substring match")
 		asJSON := fs.Bool("json", false, "output JSON")
-		if err := fs.Parse(hoistFlags(cmdArgs)); err != nil {
+		if err := fs.Parse(hoistFlags(fs, cmdArgs)); err != nil {
 			return 1
 		}
 		if *search == "" && fs.NArg() > 0 {
@@ -225,7 +272,7 @@ func Run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		depth := fs.Int("depth", 1, "neighborhood hop depth")
 		direction := fs.String("direction", "both", "traversal direction (both|out|in)")
 		asJSON := fs.Bool("json", false, "output JSON")
-		if err := fs.Parse(hoistFlags(cmdArgs)); err != nil {
+		if err := fs.Parse(hoistFlags(fs, cmdArgs)); err != nil {
 			return 1
 		}
 		if fs.NArg() < 1 {
@@ -303,7 +350,7 @@ func Run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		fs.SetOutput(stderr)
 		maxDepth := fs.Int("max-depth", 8, "maximum hop depth")
 		asJSON := fs.Bool("json", false, "output JSON")
-		if err := fs.Parse(hoistFlags(cmdArgs)); err != nil {
+		if err := fs.Parse(hoistFlags(fs, cmdArgs)); err != nil {
 			return 1
 		}
 		if fs.NArg() < 2 {
@@ -340,7 +387,7 @@ func Run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		fs.SetOutput(stderr)
 		action := fs.String("action", "failure", "action to simulate (failure|reboot|drain|shutdown|delete|modify)")
 		asJSON := fs.Bool("json", false, "output JSON")
-		if err := fs.Parse(hoistFlags(cmdArgs)); err != nil {
+		if err := fs.Parse(hoistFlags(fs, cmdArgs)); err != nil {
 			return 1
 		}
 		if fs.NArg() < 1 {
@@ -446,7 +493,7 @@ func Run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		fs := flag.NewFlagSet("preflight", flag.ContinueOnError)
 		fs.SetOutput(stderr)
 		asJSON := fs.Bool("json", false, "output JSON")
-		if err := fs.Parse(hoistFlags(cmdArgs)); err != nil {
+		if err := fs.Parse(hoistFlags(fs, cmdArgs)); err != nil {
 			return 1
 		}
 		if fs.NArg() < 2 {
@@ -488,7 +535,7 @@ func Run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		fs := flag.NewFlagSet("export", flag.ContinueOnError)
 		fs.SetOutput(stderr)
 		outFile := fs.String("o", "", "write output to file instead of stdout")
-		if err := fs.Parse(hoistFlags(cmdArgs)); err != nil {
+		if err := fs.Parse(hoistFlags(fs, cmdArgs)); err != nil {
 			return 1
 		}
 		if fs.NArg() < 1 {
@@ -520,8 +567,8 @@ func Run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	case "publish":
 		fs := flag.NewFlagSet("publish", flag.ContinueOnError)
 		fs.SetOutput(stderr)
-		noHooks := fs.Bool("no-hooks", false, "skip publisher post_hook commands")
-		if err := fs.Parse(hoistFlags(cmdArgs)); err != nil {
+		noHooks := fs.Bool("no-hooks", os.Getenv("ITHILDIN_NO_HOOKS") == "1", "skip publisher post_hook commands")
+		if err := fs.Parse(hoistFlags(fs, cmdArgs)); err != nil {
 			return 1
 		}
 		proj, g, err := loadAndReconcile(dir, !explicitDir)
@@ -621,7 +668,18 @@ func Run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	}
 }
 
-func hoistFlags(args []string) []string {
+func hoistFlags(fs *flag.FlagSet, args []string) []string {
+	type boolFlag interface {
+		IsBoolFlag() bool
+	}
+	boolFlags := make(map[string]bool)
+	if fs != nil {
+		fs.VisitAll(func(f *flag.Flag) {
+			if bf, ok := f.Value.(boolFlag); ok && bf.IsBoolFlag() {
+				boolFlags[f.Name] = true
+			}
+		})
+	}
 	var flags, pos []string
 	for i := 0; i < len(args); i++ {
 		a := args[i]
@@ -631,8 +689,9 @@ func hoistFlags(args []string) []string {
 		}
 		if strings.HasPrefix(a, "-") && a != "-" {
 			flags = append(flags, a)
-			// Hoist flag value when flag does not use '=' and is not a known boolean flag.
-			if !strings.Contains(a, "=") && a != "--json" && a != "-json" && a != "--all" && a != "-all" && a != "--strict" && a != "-strict" && i+1 < len(args) && !strings.HasPrefix(args[i+1], "-") {
+			name := strings.TrimLeft(a, "-")
+			isBool := name == "h" || name == "help" || boolFlags[name]
+			if !strings.Contains(a, "=") && !isBool && i+1 < len(args) && !strings.HasPrefix(args[i+1], "-") {
 				flags = append(flags, args[i+1])
 				i++
 			}
@@ -671,9 +730,10 @@ Usage:
   ithildin [--dir <path>] <command> [args]
 
 Commands:
-  init [--name <name>]                 Scaffold .ithildin/ in a repository
+  init [--name <name>] [--from-observed]  Scaffold .ithildin/ in a repository
+  adopt [-o file] [--force]            Generate starter intent YAML from observed.json
   validate                             Validate intent YAML & secret hygiene
-  discover [--collector <name>]        Run collectors -> .ithildin/state/observed.json
+  discover [--collector <name>] [--no-local-plugins]  Run collectors -> .ithildin/state/observed.json
   summary [--json]                     Compact overview of topology, drift & SPOFs
   query [search] [--kind/--layer/--tag] Search entities
   show <entity-id> [--depth N] [--direction both|out|in]  Inspect entity, neighbors, attrs & runbooks

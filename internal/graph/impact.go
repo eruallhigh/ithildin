@@ -3,6 +3,7 @@ package graph
 import (
 	"fmt"
 	"sort"
+	"strings"
 
 	"github.com/eruallhigh/ithildin/internal/model"
 )
@@ -159,7 +160,7 @@ func (g *MergedGraph) AnalyzeImpact(targetID, action string) (*model.ImpactRepor
 		if failed[wlID] {
 			return
 		}
-		var runTargets, deadTargets, degradedTargets []string
+		var runTargets, deadTargets, preDownTargets, degradedTargets []string
 		for _, e := range g.outgoing[wlID] {
 			if e.Kind != model.EdgeRunsOn {
 				continue
@@ -169,12 +170,16 @@ func (g *MergedGraph) AnalyzeImpact(targetID, action string) (*model.ImpactRepor
 				deadTargets = append(deadTargets, e.To)
 			} else if degraded[e.To] {
 				degradedTargets = append(degradedTargets, e.To)
+			} else if isEntityPreDown(g.Entities[e.To]) {
+				preDownTargets = append(preDownTargets, e.To)
 			}
 		}
+		// Only attribute impact when the simulated action newly affects at least one runtime target.
 		if len(deadTargets) == 0 && len(degradedTargets) == 0 {
 			return
 		}
-		if len(deadTargets) == len(runTargets) {
+		unavailable := len(deadTargets) + len(preDownTargets)
+		if unavailable == len(runTargets) {
 			d := depthOf[deadTargets[0]] + 1
 			apply(wlID, model.ImpactOutage, fmt.Sprintf("all runtime target(s) down (%s)", deadTargets[0]), d)
 		} else {
@@ -185,7 +190,7 @@ func (g *MergedGraph) AnalyzeImpact(targetID, action string) (*model.ImpactRepor
 				src = degradedTargets[0]
 			}
 			d := depthOf[src] + 1
-			apply(wlID, model.ImpactDegraded, fmt.Sprintf("reduced runtime placement (%d/%d targets healthy)", len(runTargets)-len(deadTargets), len(runTargets)), d)
+			apply(wlID, model.ImpactDegraded, fmt.Sprintf("reduced runtime placement (%d/%d targets healthy)", len(runTargets)-unavailable, len(runTargets)), d)
 		}
 	}
 
@@ -196,14 +201,17 @@ func (g *MergedGraph) AnalyzeImpact(targetID, action string) (*model.ImpactRepor
 		// Group routes_to targets by EntityKind so cross-layer hops (e.g. route -> vip AND route -> workload)
 		// are each treated as required tiers, while multiple same-kind backends remain HA-redundant.
 		type routeGroup struct {
-			total     int
-			hardDead  int
-			softDead  int
-			failover  int
-			deg       int
-			healthy   int
-			firstSrc  string
-			firstDead string
+			total         int
+			hardDead      int
+			softDead      int
+			preDownHard   int
+			preDownSoft   int
+			failover      int
+			deg           int
+			healthy       int
+			newlyAffected bool
+			firstSrc      string
+			firstDead     string
 		}
 		groups := make(map[string]*routeGroup)
 		for _, e := range g.outgoing[srcID] {
@@ -221,6 +229,7 @@ func (g *MergedGraph) AnalyzeImpact(targetID, action string) (*model.ImpactRepor
 			}
 			grp.total++
 			if failed[e.To] {
+				grp.newlyAffected = true
 				if grp.firstDead == "" {
 					grp.firstDead = e.To
 				}
@@ -235,10 +244,17 @@ func (g *MergedGraph) AnalyzeImpact(targetID, action string) (*model.ImpactRepor
 					grp.hardDead++
 				}
 			} else if degraded[e.To] {
+				grp.newlyAffected = true
 				if grp.firstSrc == "" {
 					grp.firstSrc = e.To
 				}
 				grp.deg++
+			} else if isEntityPreDown(g.Entities[e.To]) {
+				if e.EffectiveCriticality() == model.EdgeCriticalitySoft {
+					grp.preDownSoft++
+				} else {
+					grp.preDownHard++
+				}
 			} else {
 				grp.healthy++
 			}
@@ -256,11 +272,12 @@ func (g *MergedGraph) AnalyzeImpact(targetID, action string) (*model.ImpactRepor
 		var degGrp *routeGroup
 		for _, k := range keys {
 			grp := groups[k]
-			if grp.hardDead == 0 && grp.softDead == 0 && grp.failover == 0 && grp.deg == 0 {
+			if !grp.newlyAffected {
 				continue
 			}
 			d := depthOf[grp.firstSrc] + 1
-			if (grp.hardDead+grp.softDead) == grp.total && grp.hardDead > 0 {
+			totalDead := grp.hardDead + grp.softDead + grp.preDownHard + grp.preDownSoft
+			if totalDead == grp.total && (grp.hardDead+grp.preDownHard) > 0 {
 				apply(srcID, model.ImpactOutage, fmt.Sprintf("all %s routing target(s) failed (%s)", k, grp.firstDead), d)
 				return
 			}
@@ -600,17 +617,41 @@ func isVotingMemberEdge(e model.Edge) bool {
 	return true
 }
 
+func isEntityPreDown(e *model.Entity) bool {
+	return e != nil && (e.Status == model.StatusDown || e.Status == model.StatusStopped)
+}
+
+func isAutoFailoverReplicationEdge(e model.Edge) bool {
+	if e.Criticality == model.EdgeCriticalitySoft {
+		return false
+	}
+	if e.Attributes != nil {
+		if v, ok := e.Attributes["auto_failover"].(bool); ok && !v {
+			return false
+		}
+		for _, k := range []string{"failover", "mode"} {
+			if s, ok := e.Attributes[k].(string); ok {
+				switch strings.ToLower(strings.TrimSpace(s)) {
+				case "manual", "async", "backup", "cold":
+					return false
+				}
+			}
+		}
+	}
+	return true
+}
+
 func (g *MergedGraph) survivingReplicationPeer(id string, failed map[string]bool) (string, bool) {
 	for _, e := range g.outgoing[id] {
-		if e.Kind == model.EdgeReplicatesTo && !failed[e.To] {
-			if peer, ok := g.Entities[e.To]; ok && peer.Status != model.StatusDown {
+		if e.Kind == model.EdgeReplicatesTo && isAutoFailoverReplicationEdge(e) && !failed[e.To] {
+			if peer, ok := g.Entities[e.To]; ok && !isEntityPreDown(peer) {
 				return e.To, true
 			}
 		}
 	}
 	for _, e := range g.incoming[id] {
-		if e.Kind == model.EdgeReplicatesTo && !failed[e.From] {
-			if peer, ok := g.Entities[e.From]; ok && peer.Status != model.StatusDown {
+		if e.Kind == model.EdgeReplicatesTo && isAutoFailoverReplicationEdge(e) && !failed[e.From] {
+			if peer, ok := g.Entities[e.From]; ok && !isEntityPreDown(peer) {
 				return e.From, true
 			}
 		}

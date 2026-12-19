@@ -185,6 +185,7 @@ type PreflightCheck struct {
 	Target  string `yaml:"target,omitempty" json:"target,omitempty"`
 	Command string `yaml:"command,omitempty" json:"command,omitempty"`
 	Message string `yaml:"message,omitempty" json:"message,omitempty"`
+	MaxAge  string `yaml:"max_age,omitempty" json:"max_age,omitempty"`
 }
 
 // Guardrail defines an executable safety rule attached to matching entities and actions.
@@ -253,6 +254,7 @@ type ProjectMeta struct {
 type DriftConfig struct {
 	IgnoreUnmanagedKinds    []EntityKind `yaml:"ignore_unmanaged_kinds,omitempty" json:"ignore_unmanaged_kinds,omitempty"`
 	IgnoreUnmanagedPrefixes []string     `yaml:"ignore_unmanaged_prefixes,omitempty" json:"ignore_unmanaged_prefixes,omitempty"`
+	MaxObservedAge          string       `yaml:"max_observed_age,omitempty" json:"max_observed_age,omitempty"`
 }
 
 // PublisherConfig defines a derived view written by `ithildin publish`.
