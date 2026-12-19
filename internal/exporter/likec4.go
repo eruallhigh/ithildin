@@ -1,6 +1,8 @@
 package exporter
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"regexp"
 	"sort"
@@ -10,7 +12,15 @@ import (
 	"github.com/mikel/ithildin/internal/model"
 )
 
-var nonIdentRe = regexp.MustCompile(`[^a-zA-Z0-9_]+`)
+var (
+	nonIdentRe         = regexp.MustCompile(`[^a-zA-Z0-9_]+`)
+	likeC4ReservedKeys = map[string]bool{
+		"model": true, "views": true, "specification": true, "element": true,
+		"tag": true, "style": true, "view": true, "include": true, "exclude": true,
+		"extend": true, "dynamic": true, "deployment": true, "instanceof": true,
+		"this": true, "it": true, "with": true, "of": true, "where": true,
+	}
+)
 
 // ExportLikeC4 renders a MergedGraph as valid, deterministic LikeC4 .c4 DSL.
 func ExportLikeC4(g *graph.MergedGraph, projectName string) string {
@@ -60,6 +70,16 @@ func ExportLikeC4(g *graph.MergedGraph, projectName string) string {
 
 	b.WriteString("model {\n")
 
+	entities := g.SortedEntities()
+	entityIDs := make([]string, 0, len(entities))
+	for _, e := range entities {
+		if e.Kind == model.KindRunbook {
+			continue
+		}
+		entityIDs = append(entityIDs, e.ID)
+	}
+	identOf := buildUniqueIdents(entityIDs)
+
 	var writeEntity func(id string, indent int, emitting map[string]bool)
 	fqnOf := make(map[string]string)
 
@@ -68,21 +88,23 @@ func ExportLikeC4(g *graph.MergedGraph, projectName string) string {
 		if fqn, ok := fqnOf[id]; ok {
 			return fqn
 		}
+		idName := identOf[id]
+		if idName == "" {
+			idName = likeC4Ident(id)
+		}
 		if seen[id] {
-			return likeC4Ident(id)
+			return idName
 		}
 		seen[id] = true
 		if p, ok := parentOf[id]; ok {
-			fqn := buildFQN(p, seen) + "." + likeC4Ident(id)
+			fqn := buildFQN(p, seen) + "." + idName
 			fqnOf[id] = fqn
 			return fqn
 		}
-		fqn := likeC4Ident(id)
-		fqnOf[id] = fqn
-		return fqn
+		fqnOf[id] = idName
+		return idName
 	}
 
-	entities := g.SortedEntities()
 	for _, e := range entities {
 		if e.Kind == model.KindRunbook {
 			continue
@@ -100,7 +122,7 @@ func ExportLikeC4(g *graph.MergedGraph, projectName string) string {
 		}
 		emitting[id] = true
 		pad := strings.Repeat("  ", indent)
-		ident := likeC4Ident(ent.ID)
+		ident := identOf[ent.ID]
 		b.WriteString(fmt.Sprintf("%s%s = %s %s {\n", pad, ident, likeC4Ident(string(ent.Kind)), quoteC4(ent.Name)))
 
 		var tags []string
@@ -157,6 +179,10 @@ func ExportLikeC4(g *graph.MergedGraph, projectName string) string {
 		if !ok1 || !ok2 {
 			continue
 		}
+		// LikeC4 forbids relationships between a nested element and its own ancestor.
+		if fromFQN == toFQN || strings.HasPrefix(fromFQN, toFQN+".") || strings.HasPrefix(toFQN, fromFQN+".") {
+			continue
+		}
 		label := string(e.Kind)
 		if e.Label != "" {
 			label = fmt.Sprintf("%s (%s)", e.Kind, e.Label)
@@ -199,6 +225,43 @@ func ExportLikeC4(g *graph.MergedGraph, projectName string) string {
 	return b.String()
 }
 
+func buildUniqueIdents(ids []string) map[string]string {
+	sorted := append([]string(nil), ids...)
+	sort.Strings(sorted)
+	baseOf := make(map[string]string, len(sorted))
+	counts := make(map[string]int, len(sorted))
+	for _, id := range sorted {
+		base := likeC4Ident(id)
+		baseOf[id] = base
+		counts[base]++
+	}
+	out := make(map[string]string, len(sorted))
+	for _, id := range sorted {
+		base := baseOf[id]
+		if counts[base] > 1 {
+			out[id] = base + "_" + shortHash(id)
+		} else {
+			out[id] = base
+		}
+	}
+	// Safety: if a hash-suffixed ident ever collided with an existing bare ident, disambiguate.
+	used := make(map[string]string, len(out))
+	for _, id := range sorted {
+		ident := out[id]
+		if prev, exists := used[ident]; exists && prev != id {
+			ident = ident + "_" + shortHash(id+":dup")
+			out[id] = ident
+		}
+		used[ident] = id
+	}
+	return out
+}
+
+func shortHash(s string) string {
+	sum := sha256.Sum256([]byte(s))
+	return hex.EncodeToString(sum[:])[:6]
+}
+
 func likeC4Ident(raw string) string {
 	s := nonIdentRe.ReplaceAllString(raw, "_")
 	s = strings.Trim(s, "_")
@@ -206,6 +269,9 @@ func likeC4Ident(raw string) string {
 		return "entity"
 	}
 	if s[0] >= '0' && s[0] <= '9' {
+		s = "e_" + s
+	}
+	if likeC4ReservedKeys[strings.ToLower(s)] {
 		s = "e_" + s
 	}
 	return s

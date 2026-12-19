@@ -111,7 +111,9 @@ func loadConfig(path, defaultName string) (*model.Config, error) {
 		return nil, fmt.Errorf("read config %s: %w", path, err)
 	}
 	var cfg model.Config
-	if err := yaml.Unmarshal(data, &cfg); err != nil {
+	dec := yaml.NewDecoder(bytes.NewReader(data))
+	dec.KnownFields(true)
+	if err := dec.Decode(&cfg); err != nil && !errors.Is(err, io.EOF) {
 		return nil, fmt.Errorf("parse config %s: %w", path, err)
 	}
 	if cfg.APIVersion == "" {
@@ -155,6 +157,7 @@ func loadIntentDir(intentDir string) (*model.IntentDocument, error) {
 			return nil, fmt.Errorf("read intent file %s: %w", rel, err)
 		}
 		dec := yaml.NewDecoder(bytes.NewReader(data))
+		dec.KnownFields(true)
 		for {
 			var doc model.IntentDocument
 			err := dec.Decode(&doc)
@@ -262,6 +265,8 @@ func InitProject(targetDir, projectName string) error {
 project:
   name: %s
   description: "Cross-layer infrastructure and software topology"
+drift:
+  ignore_unmanaged_kinds: [code_unit]
 collectors:
   - name: repo
     type: git-repo
@@ -298,8 +303,8 @@ entities:
     addresses: ["https://web.example.internal"]
 
 edges:
-  - from: host:app-1
-    to: workload:web
+  - from: workload:web
+    to: host:app-1
     kind: runs_on
     criticality: hard
 

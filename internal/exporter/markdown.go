@@ -49,7 +49,7 @@ func ExportMarkdown(g *graph.MergedGraph, projectName string) string {
 			crit = "—"
 		}
 		b.WriteString(fmt.Sprintf("| `%s` | `%s` | %s | %s | `%s` | `%s` | %s |\n",
-			e.ID, e.Kind, e.Name, layer, e.Status, crit, addrs))
+			e.ID, e.Kind, escapeMDCell(e.Name), escapeMDCell(layer), e.Status, crit, escapeMDCell(addrs)))
 	}
 	b.WriteString("\n")
 
@@ -61,7 +61,7 @@ func ExportMarkdown(g *graph.MergedGraph, projectName string) string {
 		b.WriteString("|---|---|---|---|---|---|\n")
 		for _, s := range spofs.Entries {
 			b.WriteString(fmt.Sprintf("| `%s` | `%s` | %d | %d | %d | %s |\n",
-				s.EntityID, s.Kind, s.CriticalOutages, s.TotalOutages, s.DegradedCount, strings.Join(s.AffectedOutages, ", ")))
+				s.EntityID, s.Kind, s.CriticalOutages, s.TotalOutages, s.DegradedCount, escapeMDCell(strings.Join(s.AffectedOutages, ", "))))
 		}
 		b.WriteString("\n")
 	}
@@ -78,7 +78,7 @@ func ExportMarkdown(g *graph.MergedGraph, projectName string) string {
 				field = "—"
 			}
 			b.WriteString(fmt.Sprintf("| `%s` | `%s` | `%s` | `%s` | %s |\n",
-				d.Kind, d.Severity, d.EntityID, field, d.Message))
+				d.Kind, d.Severity, d.EntityID, escapeMDCell(field), escapeMDCell(d.Message)))
 		}
 		b.WriteString("\n")
 	}
@@ -93,7 +93,7 @@ func ExportMarkdown(g *graph.MergedGraph, projectName string) string {
 				rb = "—"
 			}
 			b.WriteString(fmt.Sprintf("| `%s` | `%s` | %s | %s | `%s` |\n",
-				gr.ID, gr.Severity, strings.Join(gr.Actions, ", "), gr.Message, rb))
+				gr.ID, gr.Severity, escapeMDCell(strings.Join(gr.Actions, ", ")), escapeMDCell(gr.Message), rb))
 		}
 		b.WriteString("\n")
 	}
@@ -122,4 +122,11 @@ func ExportMarkdown(g *graph.MergedGraph, projectName string) string {
 	}
 
 	return b.String()
+}
+
+func escapeMDCell(s string) string {
+	s = strings.ReplaceAll(s, "\r\n", " ")
+	s = strings.ReplaceAll(s, "\n", " ")
+	s = strings.ReplaceAll(s, "|", `\|`)
+	return strings.TrimSpace(s)
 }

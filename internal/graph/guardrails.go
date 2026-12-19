@@ -55,17 +55,38 @@ func (g *MergedGraph) evaluateGuardrailsWithImpact(target *model.Entity, action 
 		}
 	}
 
-	for _, gr := range g.Guardrails {
-		if !guardrailMatchesEntity(gr, target) || !guardrailMatchesAction(gr, action) {
-			continue
+	// Build full cascaded failure set so checks like peer_healthy see transitive outages.
+	failedSet := map[string]bool{target.ID: true}
+	var outageIDs []string
+	for _, item := range impact.Direct {
+		if item.Severity == model.ImpactOutage {
+			if !failedSet[item.EntityID] {
+				failedSet[item.EntityID] = true
+				outageIDs = append(outageIDs, item.EntityID)
+			}
 		}
+	}
+	for _, item := range impact.Transitive {
+		if item.Severity == model.ImpactOutage {
+			if !failedSet[item.EntityID] {
+				failedSet[item.EntityID] = true
+				outageIDs = append(outageIDs, item.EntityID)
+			}
+		}
+	}
+	sort.Strings(outageIDs)
 
+	evalOne := func(gr model.Guardrail, subject *model.Entity, viaBlastRadius bool) model.GuardrailEvaluation {
+		msg := gr.Message
+		if viaBlastRadius {
+			msg = fmt.Sprintf("[via blast radius: %s] %s", subject.ID, gr.Message)
+		}
 		ev := model.GuardrailEvaluation{
 			GuardrailID: gr.ID,
 			Name:        gr.Name,
 			Severity:    gr.Severity,
 			Outcome:     "PASS",
-			Message:     gr.Message,
+			Message:     msg,
 			RunbookID:   gr.RunbookID,
 		}
 		addRunbook(gr.RunbookID)
@@ -81,7 +102,7 @@ func (g *MergedGraph) evaluateGuardrailsWithImpact(target *model.Entity, action 
 		anyWarn := false
 		allAutoPass := len(gr.Checks) > 0
 		for _, chk := range gr.Checks {
-			res := g.evaluateCheck(chk, target, impact)
+			res := g.evaluateCheck(chk, subject, impact, failedSet)
 			ev.Checks = append(ev.Checks, res)
 			switch res.Status {
 			case "BLOCK":
@@ -105,15 +126,44 @@ func (g *MergedGraph) evaluateGuardrailsWithImpact(target *model.Entity, action 
 					ev.Outcome = "WARN"
 				}
 			} else if allAutoPass {
-				if gr.Severity == "warn" && (impact.OverallSeverity == model.ImpactOutage || impact.OverallSeverity == model.ImpactCritical) {
+				if impact.OverallSeverity == model.ImpactOutage || impact.OverallSeverity == model.ImpactCritical {
 					ev.Outcome = "WARN"
 				} else {
 					ev.Outcome = "PASS"
 				}
 			}
 		}
+		return ev
+	}
 
-		evals = append(evals, ev)
+	matchedGR := make(map[string]bool)
+	for _, gr := range g.Guardrails {
+		if !guardrailMatchesEntity(gr, target) || !guardrailMatchesAction(gr, action) {
+			continue
+		}
+		matchedGR[gr.ID] = true
+		evals = append(evals, evalOne(gr, target, false))
+	}
+
+	// Propagate guardrails attached to entities suffering OUTAGE in this action's blast radius.
+	for _, affID := range outageIDs {
+		affEnt, ok := g.Entities[affID]
+		if !ok {
+			continue
+		}
+		for _, gr := range g.Guardrails {
+			if matchedGR[gr.ID] {
+				continue
+			}
+			if !guardrailMatchesEntity(gr, affEnt) {
+				continue
+			}
+			if !guardrailMatchesAction(gr, action) && !guardrailMatchesAction(gr, "shutdown") {
+				continue
+			}
+			matchedGR[gr.ID] = true
+			evals = append(evals, evalOne(gr, affEnt, true))
+		}
 	}
 
 	// Also attach runbooks directly linked via governed_by edges.
@@ -132,7 +182,7 @@ func (g *MergedGraph) evaluateGuardrailsWithImpact(target *model.Entity, action 
 	return evals, runbooks
 }
 
-func (g *MergedGraph) evaluateCheck(chk model.PreflightCheck, target *model.Entity, impact *model.ImpactReport) model.CheckResult {
+func (g *MergedGraph) evaluateCheck(chk model.PreflightCheck, target *model.Entity, impact *model.ImpactReport, failedSet map[string]bool) model.CheckResult {
 	switch chk.Type {
 	case "cluster_quorum_survives":
 		for _, q := range impact.QuorumEffects {
@@ -160,8 +210,7 @@ func (g *MergedGraph) evaluateCheck(chk model.PreflightCheck, target *model.Enti
 		if chk.Target != "" {
 			peerTarget = chk.Target
 		}
-		failed := map[string]bool{target.ID: true}
-		if peer, ok := g.survivingReplicationPeer(peerTarget, failed); ok {
+		if peer, ok := g.survivingReplicationPeer(peerTarget, failedSet); ok {
 			return model.CheckResult{
 				Type:    chk.Type,
 				Target:  peerTarget,

@@ -18,8 +18,10 @@ type MergedGraph struct {
 	Drift      []model.DriftFinding
 	HasObs     bool
 
-	outgoing map[string][]model.Edge
-	incoming map[string][]model.Edge
+	outgoing       map[string][]model.Edge
+	incoming       map[string][]model.Edge
+	sortedEntities []*model.Entity
+	spofCache      *model.SPOFReport
 }
 
 // Reconcile merges an IntentDocument and optional ObservedState using default drift rules.
@@ -53,10 +55,11 @@ func ReconcileWithConfig(intent *model.IntentDocument, observed *model.ObservedS
 		}
 	}
 
-	// Collect observed entities and track which collectors ran.
+	// Collect observed entities and track which collectors ran and which kinds were observed.
 	observedMap := make(map[string]model.Entity)
 	observedEdges := make([]model.Edge, 0)
 	collectorsRan := make(map[string]bool)
+	observedKinds := make(map[model.EntityKind]bool)
 	if observed != nil && len(observed.Fragments) > 0 {
 		g.HasObs = true
 		for _, frag := range observed.Fragments {
@@ -66,6 +69,7 @@ func ReconcileWithConfig(intent *model.IntentDocument, observed *model.ObservedS
 			for _, ent := range frag.Entities {
 				copyEnt := cloneEntity(ent)
 				copyEnt.Observed = true
+				observedKinds[copyEnt.Kind] = true
 				if copyEnt.Collector == "" {
 					copyEnt.Collector = frag.Collector
 				}
@@ -101,8 +105,8 @@ func ReconcileWithConfig(intent *model.IntentDocument, observed *model.ObservedS
 		obs, wasObs := observedMap[id]
 		if !wasObs {
 			// Only report MISSING when observed state exists and either the entity's named collector ran
-			// or it is a runtime kind not excluded (code_unit/runbook are static unless collected).
-			if g.HasObs && shouldExpectObserved(decl, collectorsRan) {
+			// or a collector actually observed entities of this kind (static kinds are excluded unless assigned).
+			if g.HasObs && shouldExpectObserved(decl, collectorsRan, observedKinds) {
 				sev := "warning"
 				if decl.Criticality == model.CriticalityCritical || decl.Criticality == model.CriticalityHigh {
 					sev = "critical"
@@ -282,11 +286,22 @@ func ReconcileWithConfig(intent *model.IntentDocument, observed *model.ObservedS
 		return g.Drift[i].Field < g.Drift[j].Field
 	})
 
+	g.sortedEntities = make([]*model.Entity, 0, len(g.Entities))
+	for _, e := range g.Entities {
+		g.sortedEntities = append(g.sortedEntities, e)
+	}
+	sort.Slice(g.sortedEntities, func(i, j int) bool {
+		return g.sortedEntities[i].ID < g.sortedEntities[j].ID
+	})
+
 	return g
 }
 
 // SortedEntities returns all entities sorted deterministically by ID.
 func (g *MergedGraph) SortedEntities() []*model.Entity {
+	if g.sortedEntities != nil {
+		return g.sortedEntities
+	}
 	out := make([]*model.Entity, 0, len(g.Entities))
 	for _, e := range g.Entities {
 		out = append(out, e)
@@ -297,7 +312,7 @@ func (g *MergedGraph) SortedEntities() []*model.Entity {
 	return out
 }
 
-func shouldExpectObserved(decl model.Entity, collectorsRan map[string]bool) bool {
+func shouldExpectObserved(decl model.Entity, collectorsRan map[string]bool, observedKinds map[model.EntityKind]bool) bool {
 	if decl.Collector != "" {
 		return collectorsRan[decl.Collector]
 	}
@@ -306,7 +321,7 @@ func shouldExpectObserved(decl model.Entity, collectorsRan map[string]bool) bool
 	case model.KindRunbook, model.KindCodeUnit, model.KindDNSZone, model.KindNetwork, model.KindBackup, model.KindRoute, model.KindMonitor:
 		return false
 	default:
-		return true
+		return observedKinds[decl.Kind]
 	}
 }
 

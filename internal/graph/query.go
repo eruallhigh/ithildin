@@ -107,6 +107,25 @@ func (g *MergedGraph) Summary() GraphSummary {
 	return s
 }
 
+// SummaryWithSPOFs builds a GraphSummary using a precomputed SPOF map (avoiding duplicate FindSPOFs work).
+func (g *MergedGraph) SummaryWithSPOFs(spofMap map[string]model.SPOFEntry) GraphSummary {
+	var entries []model.SPOFEntry
+	for _, entry := range spofMap {
+		entries = append(entries, entry)
+	}
+	sort.Slice(entries, func(i, j int) bool {
+		if entries[i].CriticalOutages != entries[j].CriticalOutages {
+			return entries[i].CriticalOutages > entries[j].CriticalOutages
+		}
+		if entries[i].TotalOutages != entries[j].TotalOutages {
+			return entries[i].TotalOutages > entries[j].TotalOutages
+		}
+		return entries[i].EntityID < entries[j].EntityID
+	})
+	g.spofCache = &model.SPOFReport{Count: len(entries), Entries: entries}
+	return g.Summary()
+}
+
 // Search returns entities matching all supplied filters, sorted by ID.
 func (g *MergedGraph) Search(opts SearchOpts) []*model.Entity {
 	kind := strings.ToLower(strings.TrimSpace(opts.Kind))

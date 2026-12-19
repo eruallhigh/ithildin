@@ -365,10 +365,9 @@ func (c *KubernetesCollector) Collect(ctx context.Context, target map[string]any
 					Instances int `json:"instances"`
 				} `json:"spec"`
 				Status struct {
-					Phase          string `json:"phase"`
-					ReadyInstances int    `json:"readyInstances"`
-					CurrentPrimary string `json:"currentPrimary"`
-					InstancesNames []string
+					Phase          string   `json:"phase"`
+					ReadyInstances int      `json:"readyInstances"`
+					CurrentPrimary string   `json:"currentPrimary"`
 					InstanceNames  []string `json:"instanceNames"`
 				} `json:"status"`
 			} `json:"items"`
@@ -403,8 +402,13 @@ func (c *KubernetesCollector) Collect(ctx context.Context, target map[string]any
 				})
 				var primaryID string
 				var instIDs []string
-				for i := 1; i <= cl.Spec.Instances; i++ {
-					podName := fmt.Sprintf("%s-%d", cl.Metadata.Name, i)
+				instanceNames := cl.Status.InstanceNames
+				if len(instanceNames) == 0 {
+					for i := 1; i <= cl.Spec.Instances; i++ {
+						instanceNames = append(instanceNames, fmt.Sprintf("%s-%d", cl.Metadata.Name, i))
+					}
+				}
+				for _, podName := range instanceNames {
 					instID := fmt.Sprintf("database:%s/%s", sanitizeID(ns), sanitizeID(podName))
 					node := podsByName[ns+"/"+podName]
 					instStatus := model.StatusHealthy

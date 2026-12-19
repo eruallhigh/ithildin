@@ -161,13 +161,13 @@ func TestFindSPOFsAndPreflight(t *testing.T) {
 		t.Fatalf("expected NAS host or share to rank #1 SPOF, got %s", spofs.Entries[0].EntityID)
 	}
 
-	// Preflight on compute:node-1 should PASS because quorum 2/3 survives and pg-2 peer is healthy.
-	pfPass, err := g.EvaluatePreflight("compute:node-1", "drain")
+	// Preflight on compute:node-1 has CRITICAL impact (db:pg-1 + wl:solo) with passing checks -> WARN (not silent PASS).
+	pfWarn, err := g.EvaluatePreflight("compute:node-1", "drain")
 	if err != nil {
 		t.Fatalf("preflight failed: %v", err)
 	}
-	if pfPass.Decision != "PASS" {
-		t.Fatalf("expected PASS for drain on compute:node-1, got %s (%+v)", pfPass.Decision, pfPass.Guardrails)
+	if pfWarn.Decision != "WARN" {
+		t.Fatalf("expected WARN for drain on compute:node-1 (CRITICAL impact), got %s (%+v)", pfWarn.Decision, pfWarn.Guardrails)
 	}
 
 	// Preflight on host:nas-1 must BLOCK (no checks override block severity).
@@ -324,5 +324,175 @@ func TestActionAliasesAndDirectedNeighborhood(t *testing.T) {
 	}
 	if ids["wl:legacy-app"] || ids["route:api"] {
 		t.Fatalf("expected outbound walk to exclude sibling wl:legacy-app and upstream route:api, got %+v", ids)
+	}
+}
+
+func TestGuardrailPeerHealthyCascadedFailureAndBlastRadius(t *testing.T) {
+	intent, _ := buildSyntheticGraph()
+	intent.Entities = append(intent.Entities, model.Entity{ID: "compute:node-3", Kind: model.KindCompute, Name: "node-3"})
+	// Move pg-2 onto node-3 and give node-3 the ups-backed tag so draining node-3 kills peer pg-2.
+	intent.Entities[len(intent.Entities)-1].Tags = []string{"ups-backed"}
+	for i := range intent.Edges {
+		if intent.Edges[i].From == "db:pg-2" && intent.Edges[i].Kind == model.EdgeRunsOn {
+			intent.Edges[i].To = "compute:node-3"
+		}
+	}
+	g := Reconcile(intent, nil)
+
+	// peer_healthy checks db:pg-1; draining compute:node-3 kills db:pg-2, so peer_healthy MUST BLOCK.
+	pf, err := g.EvaluatePreflight("compute:node-3", "drain")
+	if err != nil {
+		t.Fatalf("preflight failed: %v", err)
+	}
+	if pf.Decision != "BLOCK" {
+		t.Fatalf("expected BLOCK when cascaded outage kills replication peer db:pg-2, got %s (%+v)", pf.Decision, pf.Guardrails)
+	}
+
+	// Rebooting host:hv-1 takes down UPS-backed compute:node-1; gr:ups-node-drain must fire via blast radius.
+	pfHV, err := g.EvaluatePreflight("host:hv-1", "reboot")
+	if err != nil {
+		t.Fatalf("preflight host:hv-1 failed: %v", err)
+	}
+	foundInherited := false
+	for _, ev := range pfHV.Guardrails {
+		if ev.GuardrailID == "gr:drain-ups" && ev.Message != "" {
+			foundInherited = true
+		}
+	}
+	if !foundInherited {
+		t.Fatalf("expected gr:drain-ups to fire via blast radius on host:hv-1 reboot, got %+v", pfHV.Guardrails)
+	}
+	if pfHV.Decision == "PASS" {
+		t.Fatalf("expected non-PASS decision for CRITICAL host:hv-1 reboot, got %s", pfHV.Decision)
+	}
+}
+
+func TestBlockGuardrailOnCriticalAndSafeImpact(t *testing.T) {
+	intent := &model.IntentDocument{
+		APIVersion: model.SchemaVersion,
+		Entities: []model.Entity{
+			{ID: "cluster:c", Kind: model.KindCluster, Name: "C", Quorum: &model.QuorumSpec{Required: 2, Total: 3}},
+			{ID: "host:h1", Kind: model.KindHost, Name: "H1"},
+			{ID: "host:h2", Kind: model.KindHost, Name: "H2"},
+			{ID: "host:h3", Kind: model.KindHost, Name: "H3"},
+			{ID: "wl:crit", Kind: model.KindWorkload, Name: "Crit", Criticality: model.CriticalityCritical},
+		},
+		Edges: []model.Edge{
+			{From: "host:h1", To: "cluster:c", Kind: model.EdgeMemberOf},
+			{From: "host:h2", To: "cluster:c", Kind: model.EdgeMemberOf},
+			{From: "host:h3", To: "cluster:c", Kind: model.EdgeMemberOf},
+			{From: "wl:crit", To: "host:h1", Kind: model.EdgeRunsOn},
+		},
+		Guardrails: []model.Guardrail{
+			{
+				ID:        "gr:block-host",
+				Name:      "Block host disruption",
+				Severity:  "block",
+				AppliesTo: model.GuardrailSelector{Kinds: []model.EntityKind{model.KindHost}},
+				Actions:   []string{"reboot"},
+				Message:   "Check quorum before reboot.",
+				Checks:    []model.PreflightCheck{{Type: "cluster_quorum_survives", Target: "cluster:c"}},
+			},
+		},
+	}
+	g := Reconcile(intent, nil)
+
+	// host:h1 has CRITICAL outage (wl:crit) -> block guardrail must NOT silently PASS.
+	pf1, _ := g.EvaluatePreflight("host:h1", "reboot")
+	if pf1.Decision != "WARN" {
+		t.Fatalf("expected WARN for block guardrail with passing checks on CRITICAL impact, got %s", pf1.Decision)
+	}
+	// host:h2 only reduces quorum margin (DEGRADED) with passing check -> PASS.
+	pf2, _ := g.EvaluatePreflight("host:h2", "reboot")
+	if pf2.Decision != "PASS" {
+		t.Fatalf("expected PASS for block guardrail with passing checks on DEGRADED impact, got %s", pf2.Decision)
+	}
+}
+
+func TestMultiBackendRoutesToAndPreExistingDownMember(t *testing.T) {
+	intent := &model.IntentDocument{
+		APIVersion: model.SchemaVersion,
+		Entities: []model.Entity{
+			{ID: "vip:lb", Kind: model.KindVIP, Name: "LB", Criticality: model.CriticalityCritical},
+			{ID: "wl:web-a", Kind: model.KindWorkload, Name: "web-a"},
+			{ID: "wl:web-b", Kind: model.KindWorkload, Name: "web-b"},
+			{ID: "host:h1", Kind: model.KindHost, Name: "h1"},
+			{ID: "host:h2", Kind: model.KindHost, Name: "h2"},
+			{ID: "host:h3", Kind: model.KindHost, Name: "h3"},
+			{ID: "cluster:c", Kind: model.KindCluster, Name: "c", Quorum: &model.QuorumSpec{Required: 2, Total: 3}},
+			{ID: "code:x", Kind: model.KindCodeUnit, Name: "x"},
+		},
+		Edges: []model.Edge{
+			{From: "vip:lb", To: "wl:web-a", Kind: model.EdgeRoutesTo},
+			{From: "vip:lb", To: "wl:web-b", Kind: model.EdgeRoutesTo},
+			{From: "wl:web-a", To: "host:h1", Kind: model.EdgeRunsOn},
+			{From: "wl:web-b", To: "host:h2", Kind: model.EdgeRunsOn},
+			{From: "host:h1", To: "cluster:c", Kind: model.EdgeMemberOf},
+			{From: "host:h2", To: "cluster:c", Kind: model.EdgeMemberOf},
+			{From: "host:h3", To: "cluster:c", Kind: model.EdgeMemberOf},
+		},
+	}
+	obs := &model.ObservedState{
+		Fragments: []model.GraphFragment{{
+			Collector: "obs",
+			Entities: []model.Entity{
+				{ID: "host:h3", Kind: model.KindHost, Name: "h3", Status: model.StatusDown},
+			},
+		}},
+	}
+	g := Reconcile(intent, obs)
+
+	// Unrelated code:x must remain SAFE even when host:h3 is already down.
+	rx, _ := g.AnalyzeImpact("code:x", "failure")
+	if rx.OverallSeverity != model.ImpactSafe || len(rx.QuorumEffects) != 0 {
+		t.Fatalf("expected unrelated code:x to be SAFE with 0 quorum effects, got %s %+v", rx.OverallSeverity, rx.QuorumEffects)
+	}
+
+	// Failing one backend host degrades vip:lb instead of OUTAGE, while losing quorum on cluster:c (h3 down + h1 failed = 1/3).
+	rh1, _ := g.AnalyzeImpact("host:h1", "failure")
+	for _, item := range append(append([]model.ImpactItem(nil), rh1.Direct...), rh1.Transitive...) {
+		if item.EntityID == "vip:lb" && item.Severity != model.ImpactDegraded {
+			t.Fatalf("expected vip:lb to be DEGRADED with 1 surviving backend, got %s (%s)", item.Severity, item.Reason)
+		}
+	}
+	if len(rh1.QuorumEffects) != 1 || rh1.QuorumEffects[0].Status != model.ImpactOutage || rh1.QuorumEffects[0].Surviving != 1 {
+		t.Fatalf("expected cluster:c quorum OUTAGE (1/3 surviving) when h1 fails with h3 already down, got %+v", rh1.QuorumEffects)
+	}
+
+	// Single-backend route still suffers OUTAGE.
+	intent2 := &model.IntentDocument{
+		APIVersion: model.SchemaVersion,
+		Entities: []model.Entity{
+			{ID: "vip:single", Kind: model.KindVIP, Name: "Single", Criticality: model.CriticalityCritical},
+			{ID: "wl:only", Kind: model.KindWorkload, Name: "only"},
+		},
+		Edges: []model.Edge{{From: "vip:single", To: "wl:only", Kind: model.EdgeRoutesTo}},
+	}
+	g2 := Reconcile(intent2, nil)
+	rOnly, _ := g2.AnalyzeImpact("wl:only", "failure")
+	if len(rOnly.Direct) != 1 || rOnly.Direct[0].EntityID != "vip:single" || rOnly.Direct[0].Severity != model.ImpactOutage {
+		t.Fatalf("expected single-backend vip:single to suffer OUTAGE, got %+v", rOnly.Direct)
+	}
+}
+
+func TestShouldExpectObservedScopedByKind(t *testing.T) {
+	intent := &model.IntentDocument{
+		APIVersion: model.SchemaVersion,
+		Entities: []model.Entity{
+			{ID: "host:app-1", Kind: model.KindHost, Name: "Host"},
+			{ID: "workload:web", Kind: model.KindWorkload, Name: "Web"},
+		},
+	}
+	obs := &model.ObservedState{
+		Fragments: []model.GraphFragment{{
+			Collector: "repo",
+			Entities:  []model.Entity{{ID: "code:app", Kind: model.KindCodeUnit, Name: "app"}},
+		}},
+	}
+	g := Reconcile(intent, obs)
+	for _, d := range g.Drift {
+		if d.Kind == model.DriftMissing {
+			t.Fatalf("did not expect MISSING drift when only code_unit collector ran, got %+v", g.Drift)
+		}
 	}
 }

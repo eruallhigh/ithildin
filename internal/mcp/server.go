@@ -43,18 +43,29 @@ func NewServerWithLoader(version string, loadFn func() (*graph.MergedGraph, erro
 	return &Server{version: version, loadFn: loadFn}
 }
 
+type nullableID struct {
+	present bool
+	raw     json.RawMessage
+}
+
+func (n *nullableID) UnmarshalJSON(data []byte) error {
+	n.present = true
+	n.raw = append(n.raw[:0], data...)
+	return nil
+}
+
 type rpcRequest struct {
 	JSONRPC string          `json:"jsonrpc"`
-	ID      any             `json:"id,omitempty"`
+	ID      nullableID      `json:"id"`
 	Method  string          `json:"method"`
 	Params  json.RawMessage `json:"params,omitempty"`
 }
 
 type rpcResponse struct {
-	JSONRPC string    `json:"jsonrpc"`
-	ID      any       `json:"id"`
-	Result  any       `json:"result,omitempty"`
-	Error   *rpcError `json:"error,omitempty"`
+	JSONRPC string          `json:"jsonrpc"`
+	ID      json.RawMessage `json:"id"`
+	Result  any             `json:"result,omitempty"`
+	Error   *rpcError       `json:"error,omitempty"`
 }
 
 type rpcError struct {
@@ -100,16 +111,17 @@ func (s *Server) Serve(in io.Reader, out io.Writer) error {
 }
 
 func (s *Server) handle(req rpcRequest) *rpcResponse {
-	// Notifications have no ID and receive no response.
-	if req.Method == "notifications/initialized" || (req.ID == nil && len(req.Method) > 14 && req.Method[:14] == "notifications/") {
+	// Per JSON-RPC 2.0, notifications omit "id" and MUST NOT receive a response.
+	if !req.ID.present {
 		return nil
 	}
+	id := req.ID.raw
 
 	switch req.Method {
 	case "initialize":
 		return &rpcResponse{
 			JSONRPC: "2.0",
-			ID:      req.ID,
+			ID:      id,
 			Result: map[string]any{
 				"protocolVersion": ProtocolVersion,
 				"serverInfo": map[string]string{
@@ -124,12 +136,12 @@ func (s *Server) handle(req rpcRequest) *rpcResponse {
 		}
 
 	case "ping":
-		return &rpcResponse{JSONRPC: "2.0", ID: req.ID, Result: map[string]any{}}
+		return &rpcResponse{JSONRPC: "2.0", ID: id, Result: map[string]any{}}
 
 	case "tools/list":
 		return &rpcResponse{
 			JSONRPC: "2.0",
-			ID:      req.ID,
+			ID:      id,
 			Result:  map[string]any{"tools": toolDefinitions()},
 		}
 
@@ -141,17 +153,17 @@ func (s *Server) handle(req rpcRequest) *rpcResponse {
 		if err := json.Unmarshal(req.Params, &params); err != nil {
 			return &rpcResponse{
 				JSONRPC: "2.0",
-				ID:      req.ID,
+				ID:      id,
 				Error:   &rpcError{Code: -32602, Message: "invalid params: " + err.Error()},
 			}
 		}
 		result := s.callTool(params.Name, params.Arguments)
-		return &rpcResponse{JSONRPC: "2.0", ID: req.ID, Result: result}
+		return &rpcResponse{JSONRPC: "2.0", ID: id, Result: result}
 
 	case "resources/list":
 		return &rpcResponse{
 			JSONRPC: "2.0",
-			ID:      req.ID,
+			ID:      id,
 			Result: map[string]any{
 				"resources": []map[string]string{
 					{"uri": "ithildin://summary", "name": "Topology Summary", "mimeType": "application/json"},
@@ -165,11 +177,11 @@ func (s *Server) handle(req rpcRequest) *rpcResponse {
 			URI string `json:"uri"`
 		}
 		if err := json.Unmarshal(req.Params, &params); err != nil {
-			return &rpcResponse{JSONRPC: "2.0", ID: req.ID, Error: &rpcError{Code: -32602, Message: "invalid params"}}
+			return &rpcResponse{JSONRPC: "2.0", ID: id, Error: &rpcError{Code: -32602, Message: "invalid params"}}
 		}
 		g, err := s.loadFn()
 		if err != nil {
-			return &rpcResponse{JSONRPC: "2.0", ID: req.ID, Error: &rpcError{Code: -32603, Message: "failed to load architecture graph: " + err.Error()}}
+			return &rpcResponse{JSONRPC: "2.0", ID: id, Error: &rpcError{Code: -32603, Message: "failed to load architecture graph: " + err.Error()}}
 		}
 		var payload any
 		switch params.URI {
@@ -184,12 +196,12 @@ func (s *Server) handle(req rpcRequest) *rpcResponse {
 				"runbooks":   g.Runbooks,
 			}
 		default:
-			return &rpcResponse{JSONRPC: "2.0", ID: req.ID, Error: &rpcError{Code: -32002, Message: "resource not found: " + params.URI}}
+			return &rpcResponse{JSONRPC: "2.0", ID: id, Error: &rpcError{Code: -32002, Message: "resource not found: " + params.URI}}
 		}
 		raw, _ := json.MarshalIndent(payload, "", "  ")
 		return &rpcResponse{
 			JSONRPC: "2.0",
-			ID:      req.ID,
+			ID:      id,
 			Result: map[string]any{
 				"contents": []map[string]string{
 					{"uri": params.URI, "mimeType": "application/json", "text": string(raw)},
@@ -200,7 +212,7 @@ func (s *Server) handle(req rpcRequest) *rpcResponse {
 	default:
 		return &rpcResponse{
 			JSONRPC: "2.0",
-			ID:      req.ID,
+			ID:      id,
 			Error:   &rpcError{Code: -32601, Message: "method not found: " + req.Method},
 		}
 	}
@@ -216,14 +228,19 @@ func (s *Server) callTool(name string, args map[string]any) map[string]any {
 		}
 		return ""
 	}
-	intArg := func(key string, def int) int {
+	intArg := func(key string, def int) (int, error) {
 		if args == nil {
-			return def
+			return def, nil
 		}
-		if v, ok := args[key].(float64); ok {
-			return int(v)
+		raw, exists := args[key]
+		if !exists || raw == nil {
+			return def, nil
 		}
-		return def
+		v, ok := raw.(float64)
+		if !ok || v != float64(int(v)) {
+			return 0, fmt.Errorf("argument '%s' must be an integer", key)
+		}
+		return int(v), nil
 	}
 
 	okJSON := func(v any) map[string]any {
@@ -264,7 +281,11 @@ func (s *Server) callTool(name string, args map[string]any) map[string]any {
 		if id == "" {
 			return errText("required argument 'id' is missing")
 		}
-		view, err := g.GetNeighborhoodDirected(id, intArg("depth", 1), strArg("direction"))
+		depth, err := intArg("depth", 1)
+		if err != nil {
+			return errText(err.Error())
+		}
+		view, err := g.GetNeighborhoodDirected(id, depth, strArg("direction"))
 		if err != nil {
 			return errText(err.Error())
 		}
@@ -276,7 +297,11 @@ func (s *Server) callTool(name string, args map[string]any) map[string]any {
 		if from == "" || to == "" {
 			return errText("required arguments 'from' and 'to' are missing")
 		}
-		paths, err := g.TracePaths(from, to, intArg("max_depth", 8))
+		maxDepth, err := intArg("max_depth", 8)
+		if err != nil {
+			return errText(err.Error())
+		}
+		paths, err := g.TracePaths(from, to, maxDepth)
 		if err != nil {
 			return errText(err.Error())
 		}

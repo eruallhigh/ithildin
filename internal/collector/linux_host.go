@@ -59,6 +59,9 @@ echo "===SEC:services==="
 `)
 	for _, svc := range services {
 		safe := sanitizeUnit(svc)
+		if safe == "" {
+			continue
+		}
 		script.WriteString(fmt.Sprintf("echo \"%s=$(systemctl is-active %s 2>/dev/null || echo inactive)\"\n", safe, safe))
 	}
 	script.WriteString("echo \"===SEC:mounts===\"\n")
@@ -143,7 +146,7 @@ echo "===SEC:services==="
 	}
 
 	layer := "compute"
-	if entityKind == model.KindHost && strings.Contains(sec["zpool"], "\n") {
+	if entityKind == model.KindHost && strings.TrimSpace(sec["zpool"]) != "" {
 		layer = "data"
 	}
 	frag.Entities = append(frag.Entities, model.Entity{

@@ -35,6 +35,12 @@ func (e ValidationError) Error() string {
 
 // ValidateIntent checks an IntentDocument for schema, referential integrity, and secret hygiene.
 func ValidateIntent(doc *IntentDocument) []ValidationError {
+	return ValidateIntentWithObserved(doc, nil)
+}
+
+// ValidateIntentWithObserved checks an IntentDocument while allowing intent edges to reference
+// entities present in optional observed state (e.g., linking declared intent to discovered workloads).
+func ValidateIntentWithObserved(doc *IntentDocument, obs *ObservedState) []ValidationError {
 	if doc == nil {
 		return []ValidationError{{Message: "intent document is nil"}}
 	}
@@ -115,15 +121,26 @@ func ValidateIntent(doc *IntentDocument) []ValidationError {
 		}
 	}
 
+	observedIDs := make(map[string]bool)
+	if obs != nil {
+		for _, frag := range obs.Fragments {
+			for _, ent := range frag.Entities {
+				if ent.ID != "" {
+					observedIDs[ent.ID] = true
+				}
+			}
+		}
+	}
+
 	for _, edge := range doc.Edges {
 		subject := fmt.Sprintf("edge %s -[%s]-> %s", edge.From, edge.Kind, edge.To)
 		if !edge.Kind.IsValid() {
 			errs = append(errs, ValidationError{File: edge.SourceFile, Subject: subject, Message: fmt.Sprintf("invalid edge kind %q", edge.Kind)})
 		}
-		if _, ok := entityIDs[edge.From]; !ok {
+		if _, ok := entityIDs[edge.From]; !ok && !observedIDs[edge.From] {
 			errs = append(errs, ValidationError{File: edge.SourceFile, Subject: subject, Message: fmt.Sprintf("source entity %q does not exist", edge.From)})
 		}
-		if _, ok := entityIDs[edge.To]; !ok {
+		if _, ok := entityIDs[edge.To]; !ok && !observedIDs[edge.To] {
 			if edge.Kind == EdgeGovernedBy {
 				if _, rbOK := runbookIDs[edge.To]; rbOK {
 					continue

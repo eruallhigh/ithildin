@@ -3,6 +3,7 @@
   "$id": "https://github.com/mikel/ithildin/spec/v1/schema.json",
   "title": "ithildin/v1 IntentDocument",
   "type": "object",
+  "additionalProperties": false,
   "properties": {
     "apiVersion": {
       "const": "ithildin/v1"
@@ -42,6 +43,7 @@
     },
     "entity": {
       "type": "object",
+      "additionalProperties": false,
       "required": ["id", "kind", "name"],
       "properties": {
         "id": { "type": "string", "pattern": "^[a-z0-9][a-z0-9._:/-]*$" },
@@ -57,6 +59,7 @@
         "attributes": { "type": "object" },
         "quorum": {
           "type": "object",
+          "additionalProperties": false,
           "required": ["required"],
           "properties": {
             "required": { "type": "integer", "minimum": 1 },
@@ -68,6 +71,7 @@
     },
     "edge": {
       "type": "object",
+      "additionalProperties": false,
       "required": ["from", "to", "kind"],
       "properties": {
         "from": { "type": "string" },
@@ -80,6 +84,7 @@
     },
     "guardrail": {
       "type": "object",
+      "additionalProperties": false,
       "required": ["id", "severity", "applies_to", "actions", "message"],
       "properties": {
         "id": { "type": "string" },
@@ -87,6 +92,7 @@
         "severity": { "type": "string", "enum": ["block", "warn"] },
         "applies_to": {
           "type": "object",
+          "additionalProperties": false,
           "properties": {
             "entity_ids": { "type": "array", "items": { "type": "string" } },
             "kinds": { "type": "array", "items": { "$ref": "#/$defs/entityKind" } },
@@ -100,6 +106,7 @@
           "type": "array",
           "items": {
             "type": "object",
+            "additionalProperties": false,
             "required": ["type"],
             "properties": {
               "type": { "type": "string" },
@@ -113,6 +120,7 @@
     },
     "runbook": {
       "type": "object",
+      "additionalProperties": false,
       "required": ["id", "name"],
       "properties": {
         "id": { "type": "string" },

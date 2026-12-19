@@ -29,8 +29,20 @@ func (c *DockerCollector) Name() string { return c.name }
 const dockerProbeScript = `
 echo "===SEC:host==="
 hostname
-echo "===SEC:containers==="
-docker ps --all --format '{{json .}}' 2>/dev/null || true
+if ! command -v docker >/dev/null 2>&1; then
+  echo "===SEC:err==="
+  echo "docker binary not found"
+else
+  ps_out=$(docker ps --all --format '{{json .}}' 2>&1)
+  ps_rc=$?
+  if [ "$ps_rc" -ne 0 ]; then
+    echo "===SEC:ps_err==="
+    printf '%s\n' "$ps_out"
+  else
+    echo "===SEC:containers==="
+    printf '%s\n' "$ps_out"
+  fi
+fi
 `
 
 func (c *DockerCollector) Collect(ctx context.Context, target map[string]any) (*model.GraphFragment, error) {
@@ -44,6 +56,15 @@ func (c *DockerCollector) Collect(ctx context.Context, target map[string]any) (*
 	}
 	sec := parseSections(raw)
 	hostname := strings.TrimSpace(sec["host"])
+	if hostname == "" {
+		return nil, fmt.Errorf("docker probe on %s returned empty hostname", sshTarget)
+	}
+	if errMsg := strings.TrimSpace(sec["err"]); errMsg != "" {
+		return nil, fmt.Errorf("docker probe on %s: %s", sshTarget, errMsg)
+	}
+	if psErr := strings.TrimSpace(sec["ps_err"]); psErr != "" {
+		return nil, fmt.Errorf("docker ps on %s failed: %s", sshTarget, psErr)
+	}
 	parentID := parentOverride
 	if parentID == "" {
 		parentID = "host:" + sanitizeID(hostname)

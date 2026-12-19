@@ -28,8 +28,8 @@ func TestCLISmokeAgainstSynthetic(t *testing.T) {
 	if code, out, _ := run("preflight", "reboot", "host:nas-1"); code != 3 || !strings.Contains(out, "BLOCK") {
 		t.Fatalf("expected preflight exit 3 BLOCK on host:nas-1, got code=%d out=%q", code, out)
 	}
-	if code, out, _ := run("preflight", "drain", "compute:k8s-1"); code != 0 || !strings.Contains(out, "PASS") {
-		t.Fatalf("expected preflight exit 0 PASS on compute:k8s-1, got code=%d out=%q", code, out)
+	if code, out, _ := run("preflight", "drain", "compute:k8s-1"); code != 0 || !strings.Contains(out, "WARN") {
+		t.Fatalf("expected preflight exit 0 WARN on compute:k8s-1 (CRITICAL impact), got code=%d out=%q", code, out)
 	}
 	if code, out, _ := run("spofs"); code != 0 || !strings.Contains(out, "host:nas-1") {
 		t.Fatalf("expected spofs to include host:nas-1, got code=%d out=%q", code, out)
@@ -83,5 +83,57 @@ func TestPartialDiscoverPreservesOtherFragments(t *testing.T) {
 	}
 	if !strings.Contains(string(raw), `"collector": "other-col"`) || !strings.Contains(string(raw), `"collector": "repo"`) {
 		t.Fatalf("expected both other-col and repo fragments preserved, got:\n%s", string(raw))
+	}
+
+	// Unknown collector name must exit 1 AND preserve observed.json untouched.
+	out.Reset()
+	errBuf.Reset()
+	if code := Run([]string{"--dir", dir, "discover", "--collector", "does-not-exist"}, strings.NewReader(""), &out, &errBuf); code != 1 {
+		t.Fatalf("expected exit 1 for unknown collector, got %d (err=%s)", code, errBuf.String())
+	}
+	afterTypo, _ := os.ReadFile(filepath.Join(dir, ".ithildin", "state", "observed.json"))
+	if string(afterTypo) != string(raw) {
+		t.Fatalf("expected observed.json preserved after unknown collector, got:\n%s", string(afterTypo))
+	}
+
+	// Failing collector must exit 1 AND preserve observed.json untouched.
+	pluginDir := filepath.Join(dir, ".ithildin", "plugins")
+	_ = os.MkdirAll(pluginDir, 0o755)
+	_ = os.WriteFile(filepath.Join(pluginDir, "ithildin-collector-broken"), []byte("#!/bin/sh\necho boom >&2\nexit 1\n"), 0o755)
+	cfgPath := filepath.Join(dir, ".ithildin", "config.yaml")
+	cfgRaw, _ := os.ReadFile(cfgPath)
+	_ = os.WriteFile(cfgPath, append(cfgRaw, []byte("  - name: broken\n    type: broken\n    enabled: false\n")...), 0o644)
+
+	out.Reset()
+	errBuf.Reset()
+	if code := Run([]string{"--dir", dir, "discover", "--collector", "broken"}, strings.NewReader(""), &out, &errBuf); code != 1 {
+		t.Fatalf("expected exit 1 for failing collector, got %d (err=%s)", code, errBuf.String())
+	}
+	afterFail, _ := os.ReadFile(filepath.Join(dir, ".ithildin", "state", "observed.json"))
+	if string(afterFail) != string(raw) {
+		t.Fatalf("expected observed.json preserved after failing collector, got:\n%s", string(afterFail))
+	}
+}
+
+func TestInitScaffoldImpactAndDriftClean(t *testing.T) {
+	dir := t.TempDir()
+	var out, errBuf bytes.Buffer
+	if code := Run([]string{"--dir", dir, "init", "--name", "fresh"}, strings.NewReader(""), &out, &errBuf); code != 0 {
+		t.Fatalf("init failed: %d %s", code, errBuf.String())
+	}
+	out.Reset()
+	errBuf.Reset()
+	if code := Run([]string{"--dir", dir, "impact", "host:app-1"}, strings.NewReader(""), &out, &errBuf); code != 0 || !strings.Contains(out.String(), "workload:web") || !strings.Contains(out.String(), "OUTAGE") {
+		t.Fatalf("expected failing host:app-1 to cause OUTAGE on workload:web, got code=%d out=%q err=%q", code, out.String(), errBuf.String())
+	}
+	out.Reset()
+	errBuf.Reset()
+	if code := Run([]string{"--dir", dir, "discover"}, strings.NewReader(""), &out, &errBuf); code != 0 {
+		t.Fatalf("discover failed: %d %s", code, errBuf.String())
+	}
+	out.Reset()
+	errBuf.Reset()
+	if code := Run([]string{"--dir", dir, "drift"}, strings.NewReader(""), &out, &errBuf); code != 0 {
+		t.Fatalf("expected 0 drift after init + discover, got code=%d out=%q err=%q", code, out.String(), errBuf.String())
 	}
 }

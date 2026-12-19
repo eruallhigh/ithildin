@@ -117,6 +117,7 @@ func RunAll(ctx context.Context, cfg *model.Config, rootDir, filterName string) 
 	}
 	var jobs []job
 	var initErrs []error
+	matched := false
 
 	for _, cc := range cfg.Collectors {
 		if filterName != "" && cc.Name != filterName {
@@ -125,6 +126,7 @@ func RunAll(ctx context.Context, cfg *model.Config, rootDir, filterName string) 
 		if filterName == "" && !cc.Enabled {
 			continue
 		}
+		matched = true
 		switch cc.Type {
 		case "git-repo":
 			jobs = append(jobs, job{cfg: cc, col: NewGitRepoCollector(cc.Name, rootDir)})
@@ -148,6 +150,10 @@ func RunAll(ctx context.Context, cfg *model.Config, rootDir, filterName string) 
 		}
 	}
 
+	if filterName != "" && !matched {
+		initErrs = append(initErrs, fmt.Errorf("collector %q not found in config", filterName))
+	}
+
 	var (
 		mu        sync.Mutex
 		wg        sync.WaitGroup
@@ -166,6 +172,8 @@ func RunAll(ctx context.Context, cfg *model.Config, rootDir, filterName string) 
 				errs = append(errs, fmt.Errorf("collector %q: %w", j.cfg.Name, err))
 				return
 			}
+			// Ensure collector name matches config so merges replace deterministically.
+			frag.Collector = j.cfg.Name
 			fragments = append(fragments, *frag)
 		}(j)
 	}

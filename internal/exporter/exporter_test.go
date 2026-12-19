@@ -92,3 +92,27 @@ func TestExportHTMLAgentGuideAndPublish(t *testing.T) {
 		t.Fatalf("expected post_hook marker file to exist: %v", err)
 	}
 }
+
+func TestExporterCollisionFreeIdentsAndMarkdownEscaping(t *testing.T) {
+	intent := &model.IntentDocument{
+		APIVersion: model.SchemaVersion,
+		Entities: []model.Entity{
+			{ID: "svc:a-b", Kind: model.KindWorkload, Name: "dash", Layer: "platform"},
+			{ID: "svc:a_b", Kind: model.KindWorkload, Name: "underscore", Layer: "platform"},
+			{ID: "svc:a.b", Kind: model.KindWorkload, Name: "dot | pipe\nline2", Layer: "platform"},
+		},
+	}
+	g := graph.Reconcile(intent, nil)
+	c4 := ExportLikeC4(g, "collision")
+	if strings.Contains(c4, "svc_a_b =") {
+		t.Fatalf("expected colliding IDs to get unique hash suffixes in LikeC4, got:\n%s", c4)
+	}
+	mm := ExportMermaid(g, "collision")
+	if strings.Contains(mm, "n_svc_a_b[") {
+		t.Fatalf("expected colliding IDs to get unique hash suffixes in Mermaid, got:\n%s", mm)
+	}
+	md := ExportMarkdown(g, "collision")
+	if !strings.Contains(md, `dot \| pipe line2`) {
+		t.Fatalf("expected pipe and newline escaped in Markdown table, got:\n%s", md)
+	}
+}

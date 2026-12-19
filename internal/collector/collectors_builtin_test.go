@@ -204,3 +204,61 @@ func TestLinuxHostRejectsUnsafeMountPaths(t *testing.T) {
 		t.Fatalf("expected quoted /safe mount check in script:\n%s", capturedScript)
 	}
 }
+
+func TestCollectorEdgeCases(t *testing.T) {
+	// Single-pool linux-host must get layer "data".
+	lhOut := "===SEC:host===\nnas\n===SEC:zpool===\ntank\t10T\t5T\t5T\t50%\tONLINE\n===SEC:services===\n===SEC:mounts===\n"
+	lhFrag, err := NewLinuxHostCollector("lh", mockRunner{fn: func(_ string, _ ...string) ([]byte, error) {
+		return []byte(lhOut), nil
+	}}).Collect(context.Background(), nil)
+	if err != nil || lhFrag.Entities[0].Layer != "data" {
+		t.Fatalf("expected single-pool host layer=data, got err=%v layer=%q", err, lhFrag.Entities[0].Layer)
+	}
+
+	// Libvirt must preserve multiple disks and interfaces.
+	lvOut := "===SEC:host===\nhv\n===SEC:vms===\nvm1\n===SEC:details===\n>>>VM:vm1\nState: running\ndisk: vda=/a.qcow2\ndisk: vdb=/b.qcow2\niface: br0 mac=aa\niface: br1 mac=bb\n"
+	lvFrag, err := NewLibvirtCollector("lv", mockRunner{fn: func(_ string, _ ...string) ([]byte, error) {
+		return []byte(lvOut), nil
+	}}).Collect(context.Background(), nil)
+	if err != nil || len(lvFrag.Entities) != 1 {
+		t.Fatalf("libvirt failed: err=%v frag=%+v", err, lvFrag)
+	}
+	diskStr, _ := lvFrag.Entities[0].Attributes["disk"].(string)
+	if !strings.Contains(diskStr, "vda=/a.qcow2") || !strings.Contains(diskStr, "vdb=/b.qcow2") {
+		t.Fatalf("expected both disks preserved, got %v", lvFrag.Entities[0].Attributes)
+	}
+	if !strings.Contains(proxmoxProbeScript, "hostpci[0-9]*") {
+		t.Fatal("expected proxmoxProbeScript to match hostpci0:")
+	}
+}
+
+func TestKubernetesCNPGUsesInstanceNames(t *testing.T) {
+	frag, err := NewKubernetesCollector("k8s", mockRunner{fn: func(_ string, args ...string) ([]byte, error) {
+		res := strings.Join(args, " ")
+		switch {
+		case strings.Contains(res, "nodes"):
+			return []byte(`{"items":[{"metadata":{"name":"n1"},"status":{"conditions":[{"type":"Ready","status":"True"}]}}]}`), nil
+		case strings.Contains(res, "pods"):
+			return []byte(`{"items":[{"metadata":{"name":"pg-1","namespace":"db"},"spec":{"nodeName":"n1"},"status":{"phase":"Running"}},{"metadata":{"name":"pg-3","namespace":"db"},"spec":{"nodeName":"n1"},"status":{"phase":"Running"}}]}`), nil
+		case strings.Contains(res, "clusters.postgresql.cnpg.io"):
+			return []byte(`{"items":[{"metadata":{"name":"pg","namespace":"db"},"spec":{"instances":2},"status":{"phase":"Cluster in healthy state","readyInstances":2,"currentPrimary":"pg-3","instanceNames":["pg-1","pg-3"]}}]}`), nil
+		default:
+			return []byte(`{"items":[]}`), nil
+		}
+	}}).Collect(context.Background(), map[string]any{"cluster_name": "k8s"})
+	if err != nil {
+		t.Fatalf("Collect failed: %v", err)
+	}
+	found1, found3 := false, false
+	for _, e := range frag.Entities {
+		if e.ID == "database:db/pg-1" {
+			found1 = true
+		}
+		if e.ID == "database:db/pg-3" {
+			found3 = true
+		}
+	}
+	if !found1 || !found3 {
+		t.Fatalf("expected non-contiguous CNPG instances pg-1 and pg-3, got %+v", frag.Entities)
+	}
+}

@@ -8,8 +8,9 @@ import (
 )
 
 // AnalyzeImpact simulates the failure/disruption of targetID and propagates cross-layer effects
-// accounting for containment (hosts/runs_on), cluster quorum (member_of), HA replication peers
-// (replicates_to), and hard vs soft dependencies (depends_on/mounts/routes_to).
+// using an adjacency-driven worklist accounting for containment (hosts/runs_on), cluster quorum
+// (member_of), HA replication peers (replicates_to), multi-backend routing (routes_to), and
+// hard vs soft dependencies (depends_on/mounts).
 func (g *MergedGraph) AnalyzeImpact(targetID, action string) (*model.ImpactReport, error) {
 	target, ok := g.Entities[targetID]
 	if !ok {
@@ -23,271 +24,299 @@ func (g *MergedGraph) AnalyzeImpact(targetID, action string) (*model.ImpactRepor
 	degraded := make(map[string]bool)
 	impactMap := make(map[string]model.ImpactItem)
 	quorumMap := make(map[string]model.QuorumEffect)
-
-	// Iterative fixed-point propagation until no new outages or degradations occur.
-	type stepCandidate struct {
-		id     string
-		sev    model.ImpactSeverity
-		reason string
-		depth  int
-	}
-
 	depthOf := map[string]int{targetID: 0}
 
-	for iter := 0; iter < len(g.Entities)+5; iter++ {
-		changed := false
-		var candidates []stepCandidate
+	queue := []string{targetID}
+	inQueue := map[string]bool{targetID: true}
+	enqueue := func(id string) {
+		if !inQueue[id] {
+			inQueue[id] = true
+			queue = append(queue, id)
+		}
+	}
 
-		// 1. Evaluate cluster quorum impact from any failed member_of sources.
-		for _, ent := range g.SortedEntities() {
-			if ent.Quorum == nil || failed[ent.ID] {
-				continue
-			}
-			var members []string
-			var lost []string
-			for _, e := range g.incoming[ent.ID] {
-				if e.Kind == model.EdgeMemberOf {
-					if !isVotingMemberEdge(e) {
-						continue
-					}
-					members = append(members, e.From)
-					if failed[e.From] {
-						lost = append(lost, e.From)
-					} else if m, ok := g.Entities[e.From]; ok && m.Status == model.StatusDown {
-						lost = append(lost, e.From)
-					}
+	apply := func(id string, sev model.ImpactSeverity, reason string, depth int) {
+		if id == targetID {
+			return
+		}
+		ent, exists := g.Entities[id]
+		if !exists {
+			return
+		}
+		if depth < 1 {
+			depth = 1
+		}
+		prev, hasPrev := impactMap[id]
+		if sev == model.ImpactOutage {
+			if !failed[id] {
+				failed[id] = true
+				delete(degraded, id)
+				depthOf[id] = depth
+				impactMap[id] = model.ImpactItem{
+					EntityID:    ent.ID,
+					Name:        ent.Name,
+					Kind:        ent.Kind,
+					Criticality: ent.Criticality,
+					Severity:    model.ImpactOutage,
+					Reason:      reason,
+					Depth:       depth,
 				}
+				enqueue(id)
 			}
-			if len(lost) == 0 {
-				continue
-			}
-			total := ent.Quorum.Total
-			if total == 0 {
-				total = len(members)
-			}
-			surviving := total - len(lost)
-			if surviving < 0 {
-				surviving = 0
-			}
-			// Determine min depth among lost members.
-			minD := 1
-			for _, l := range lost {
-				if d, ok := depthOf[l]; ok && d+1 > minD {
-					minD = d + 1
+		} else if sev == model.ImpactDegraded {
+			if !failed[id] && (!hasPrev || prev.Severity != model.ImpactDegraded) {
+				degraded[id] = true
+				if _, hasD := depthOf[id]; !hasD {
+					depthOf[id] = depth
 				}
-			}
-
-			lostLabel := lost[0]
-			if len(lost) > 1 {
-				lostLabel = fmt.Sprintf("%s (+%d more)", lost[0], len(lost)-1)
-			}
-
-			if surviving < ent.Quorum.Required {
-				quorumMap[ent.ID] = model.QuorumEffect{
-					ClusterID:  ent.ID,
-					Name:       ent.Name,
-					Total:      total,
-					Required:   ent.Quorum.Required,
-					Surviving:  surviving,
-					Status:     model.ImpactOutage,
-					LostMember: lostLabel,
+				impactMap[id] = model.ImpactItem{
+					EntityID:    ent.ID,
+					Name:        ent.Name,
+					Kind:        ent.Kind,
+					Criticality: ent.Criticality,
+					Severity:    model.ImpactDegraded,
+					Reason:      reason,
+					Depth:       depth,
 				}
-				candidates = append(candidates, stepCandidate{
-					id:     ent.ID,
-					sev:    model.ImpactOutage,
-					reason: fmt.Sprintf("quorum lost (%d/%d surviving, need %d)", surviving, total, ent.Quorum.Required),
-					depth:  minD,
-				})
-			} else if surviving < total {
-				quorumMap[ent.ID] = model.QuorumEffect{
-					ClusterID:  ent.ID,
-					Name:       ent.Name,
-					Total:      total,
-					Required:   ent.Quorum.Required,
-					Surviving:  surviving,
-					Status:     model.ImpactDegraded,
-					LostMember: lostLabel,
-				}
-				candidates = append(candidates, stepCandidate{
-					id:     ent.ID,
-					sev:    model.ImpactDegraded,
-					reason: fmt.Sprintf("quorum margin reduced (%d/%d surviving, need %d)", surviving, total, ent.Quorum.Required),
-					depth:  minD,
-				})
+				enqueue(id)
 			}
 		}
+	}
 
-		// 2. Physical/virtual containment: parent --hosts--> child.
-		for _, e := range g.Edges {
-			if e.Kind != model.EdgeHosts {
+	evalCluster := func(clusterID string) {
+		ent, ok := g.Entities[clusterID]
+		if !ok || ent.Quorum == nil || failed[clusterID] {
+			return
+		}
+		var members []string
+		var failedMembers []string
+		var preDownMembers []string
+		for _, e := range g.incoming[clusterID] {
+			if e.Kind != model.EdgeMemberOf || !isVotingMemberEdge(e) {
 				continue
 			}
-			if !failed[e.From] && !degraded[e.From] {
-				continue
-			}
-			if failed[e.To] {
-				continue
-			}
-			d := depthOf[e.From] + 1
+			members = append(members, e.From)
 			if failed[e.From] {
-				candidates = append(candidates, stepCandidate{
-					id:     e.To,
-					sev:    model.ImpactOutage,
-					reason: fmt.Sprintf("hosted on failed %s", e.From),
-					depth:  d,
-				})
-			} else {
-				candidates = append(candidates, stepCandidate{
-					id:     e.To,
-					sev:    model.ImpactDegraded,
-					reason: fmt.Sprintf("hosted on degraded %s", e.From),
-					depth:  d,
-				})
+				failedMembers = append(failedMembers, e.From)
+			} else if m, ok := g.Entities[e.From]; ok && m.Status == model.StatusDown {
+				preDownMembers = append(preDownMembers, e.From)
 			}
 		}
+		// Only attribute a quorum effect when this simulated action causes at least one voting member failure.
+		if len(failedMembers) == 0 {
+			return
+		}
+		lost := append(append([]string(nil), failedMembers...), preDownMembers...)
+		total := ent.Quorum.Total
+		if total == 0 {
+			total = len(members)
+		}
+		surviving := total - len(lost)
+		if surviving < 0 {
+			surviving = 0
+		}
+		minD := -1
+		for _, l := range failedMembers {
+			if d, ok := depthOf[l]; ok && (minD == -1 || d+1 < minD) {
+				minD = d + 1
+			}
+		}
+		if minD < 1 {
+			minD = 1
+		}
 
-		// 3. Multi-target placement: workload --runs_on--> compute/host.
-		// If a workload has multiple runs_on targets and at least one survives, it is DEGRADED, not OUTAGE.
-		for _, ent := range g.SortedEntities() {
-			if failed[ent.ID] {
+		lostLabel := lost[0]
+		if len(lost) > 1 {
+			lostLabel = fmt.Sprintf("%s (+%d more)", lost[0], len(lost)-1)
+		}
+
+		if surviving < ent.Quorum.Required {
+			quorumMap[clusterID] = model.QuorumEffect{
+				ClusterID:  ent.ID,
+				Name:       ent.Name,
+				Total:      total,
+				Required:   ent.Quorum.Required,
+				Surviving:  surviving,
+				Status:     model.ImpactOutage,
+				LostMember: lostLabel,
+			}
+			apply(clusterID, model.ImpactOutage, fmt.Sprintf("quorum lost (%d/%d surviving, need %d)", surviving, total, ent.Quorum.Required), minD)
+		} else if surviving < total {
+			quorumMap[clusterID] = model.QuorumEffect{
+				ClusterID:  ent.ID,
+				Name:       ent.Name,
+				Total:      total,
+				Required:   ent.Quorum.Required,
+				Surviving:  surviving,
+				Status:     model.ImpactDegraded,
+				LostMember: lostLabel,
+			}
+			apply(clusterID, model.ImpactDegraded, fmt.Sprintf("quorum margin reduced (%d/%d surviving, need %d)", surviving, total, ent.Quorum.Required), minD)
+		}
+	}
+
+	evalRunsOn := func(wlID string) {
+		if failed[wlID] {
+			return
+		}
+		var runTargets, deadTargets, degradedTargets []string
+		for _, e := range g.outgoing[wlID] {
+			if e.Kind != model.EdgeRunsOn {
 				continue
 			}
-			var runTargets []string
-			var deadTargets []string
-			var degradedTargets []string
-			for _, e := range g.outgoing[ent.ID] {
-				if e.Kind != model.EdgeRunsOn {
+			runTargets = append(runTargets, e.To)
+			if failed[e.To] {
+				deadTargets = append(deadTargets, e.To)
+			} else if degraded[e.To] {
+				degradedTargets = append(degradedTargets, e.To)
+			}
+		}
+		if len(deadTargets) == 0 && len(degradedTargets) == 0 {
+			return
+		}
+		if len(deadTargets) == len(runTargets) {
+			d := depthOf[deadTargets[0]] + 1
+			apply(wlID, model.ImpactOutage, fmt.Sprintf("all runtime target(s) down (%s)", deadTargets[0]), d)
+		} else {
+			src := ""
+			if len(deadTargets) > 0 {
+				src = deadTargets[0]
+			} else {
+				src = degradedTargets[0]
+			}
+			d := depthOf[src] + 1
+			apply(wlID, model.ImpactDegraded, fmt.Sprintf("reduced runtime placement (%d/%d targets healthy)", len(runTargets)-len(deadTargets), len(runTargets)), d)
+		}
+	}
+
+	evalRoutesTo := func(srcID string) {
+		if failed[srcID] {
+			return
+		}
+		total := 0
+		hardDead := 0
+		softDead := 0
+		failover := 0
+		deg := 0
+		healthy := 0
+		firstSrc := ""
+		firstDead := ""
+		for _, e := range g.outgoing[srcID] {
+			if e.Kind != model.EdgeRoutesTo {
+				continue
+			}
+			total++
+			if failed[e.To] {
+				if firstDead == "" {
+					firstDead = e.To
+				}
+				if firstSrc == "" {
+					firstSrc = e.To
+				}
+				if _, hasPeer := g.survivingReplicationPeer(e.To, failed); hasPeer {
+					failover++
+				} else if e.EffectiveCriticality() == model.EdgeCriticalitySoft {
+					softDead++
+				} else {
+					hardDead++
+				}
+			} else if degraded[e.To] {
+				if firstSrc == "" {
+					firstSrc = e.To
+				}
+				deg++
+			} else {
+				healthy++
+			}
+		}
+		if total == 0 || (hardDead == 0 && softDead == 0 && failover == 0 && deg == 0) {
+			return
+		}
+		d := depthOf[firstSrc] + 1
+		if (hardDead+softDead) == total && hardDead > 0 {
+			apply(srcID, model.ImpactOutage, fmt.Sprintf("all routing backend(s) failed (%s)", firstDead), d)
+		} else {
+			apply(srcID, model.ImpactDegraded, fmt.Sprintf("reduced routing backends (%d/%d targets healthy)", healthy, total), d)
+		}
+	}
+
+	evalDepEdge := func(e model.Edge) {
+		if failed[e.From] {
+			return
+		}
+		if !failed[e.To] && !degraded[e.To] {
+			return
+		}
+		d := depthOf[e.To] + 1
+		if failed[e.To] {
+			if peer, hasPeer := g.survivingReplicationPeer(e.To, failed); hasPeer {
+				apply(e.From, model.ImpactDegraded, fmt.Sprintf("%s %s failed; failover peer %s available", e.Kind, e.To, peer), d)
+			} else if e.EffectiveCriticality() == model.EdgeCriticalitySoft {
+				apply(e.From, model.ImpactDegraded, fmt.Sprintf("soft %s on failed %s", e.Kind, e.To), d)
+			} else {
+				apply(e.From, model.ImpactOutage, fmt.Sprintf("hard %s on failed %s", e.Kind, e.To), d)
+			}
+		} else {
+			apply(e.From, model.ImpactDegraded, fmt.Sprintf("%s on degraded %s", e.Kind, e.To), d)
+		}
+	}
+
+	for head := 0; head < len(queue); head++ {
+		u := queue[head]
+		delete(inQueue, u)
+		uFailed := failed[u]
+
+		for _, e := range g.outgoing[u] {
+			switch e.Kind {
+			case model.EdgeHosts:
+				if failed[e.To] {
 					continue
 				}
-				runTargets = append(runTargets, e.To)
-				if failed[e.To] {
-					deadTargets = append(deadTargets, e.To)
-				} else if degraded[e.To] {
-					degradedTargets = append(degradedTargets, e.To)
-				}
-			}
-			if len(deadTargets) == 0 && len(degradedTargets) == 0 {
-				continue
-			}
-			if len(deadTargets) == len(runTargets) {
-				d := depthOf[deadTargets[0]] + 1
-				candidates = append(candidates, stepCandidate{
-					id:     ent.ID,
-					sev:    model.ImpactOutage,
-					reason: fmt.Sprintf("all runtime target(s) down (%s)", deadTargets[0]),
-					depth:  d,
-				})
-			} else {
-				src := ""
-				if len(deadTargets) > 0 {
-					src = deadTargets[0]
+				d := depthOf[u] + 1
+				if uFailed {
+					apply(e.To, model.ImpactOutage, fmt.Sprintf("hosted on failed %s", u), d)
 				} else {
-					src = degradedTargets[0]
+					apply(e.To, model.ImpactDegraded, fmt.Sprintf("hosted on degraded %s", u), d)
 				}
-				d := depthOf[src] + 1
-				candidates = append(candidates, stepCandidate{
-					id:     ent.ID,
-					sev:    model.ImpactDegraded,
-					reason: fmt.Sprintf("reduced runtime placement (%d/%d targets healthy)", len(runTargets)-len(deadTargets), len(runTargets)),
-					depth:  d,
-				})
-			}
-		}
-
-		// 4. Dependencies: consumer --(depends_on|mounts|routes_to)--> dependency.
-		for _, e := range g.Edges {
-			if e.Kind != model.EdgeDependsOn && e.Kind != model.EdgeMounts && e.Kind != model.EdgeRoutesTo {
-				continue
-			}
-			if failed[e.From] {
-				continue
-			}
-			if !failed[e.To] && !degraded[e.To] {
-				continue
-			}
-			d := depthOf[e.To] + 1
-			if failed[e.To] {
-				// If dependency has a surviving replication peer, degrade rather than outage.
-				if peer, hasPeer := g.survivingReplicationPeer(e.To, failed); hasPeer {
-					candidates = append(candidates, stepCandidate{
-						id:     e.From,
-						sev:    model.ImpactDegraded,
-						reason: fmt.Sprintf("%s %s failed; failover peer %s available", e.Kind, e.To, peer),
-						depth:  d,
-					})
-				} else if e.EffectiveCriticality() == model.EdgeCriticalitySoft {
-					candidates = append(candidates, stepCandidate{
-						id:     e.From,
-						sev:    model.ImpactDegraded,
-						reason: fmt.Sprintf("soft %s on failed %s", e.Kind, e.To),
-						depth:  d,
-					})
-				} else {
-					candidates = append(candidates, stepCandidate{
-						id:     e.From,
-						sev:    model.ImpactOutage,
-						reason: fmt.Sprintf("hard %s on failed %s", e.Kind, e.To),
-						depth:  d,
-					})
+			case model.EdgeMemberOf:
+				if uFailed && isVotingMemberEdge(e) {
+					evalCluster(e.To)
 				}
-			} else {
-				candidates = append(candidates, stepCandidate{
-					id:     e.From,
-					sev:    model.ImpactDegraded,
-					reason: fmt.Sprintf("%s on degraded %s", e.Kind, e.To),
-					depth:  d,
-				})
-			}
-		}
-
-		// Apply candidates; OUTAGE always overrides DEGRADED.
-		for _, c := range candidates {
-			if c.id == targetID {
-				continue
-			}
-			ent, ok := g.Entities[c.id]
-			if !ok {
-				continue
-			}
-			prev, exists := impactMap[c.id]
-			if c.sev == model.ImpactOutage {
-				if !failed[c.id] {
-					failed[c.id] = true
-					delete(degraded, c.id)
-					depthOf[c.id] = c.depth
-					impactMap[c.id] = model.ImpactItem{
-						EntityID:    ent.ID,
-						Name:        ent.Name,
-						Kind:        ent.Kind,
-						Criticality: ent.Criticality,
-						Severity:    model.ImpactOutage,
-						Reason:      c.reason,
-						Depth:       c.depth,
+			case model.EdgeReplicatesTo:
+				// If u just failed and its replication peer p was already failed, consumers of p may lose failover.
+				if uFailed && failed[e.To] {
+					for _, pe := range g.incoming[e.To] {
+						switch pe.Kind {
+						case model.EdgeDependsOn, model.EdgeMounts:
+							evalDepEdge(pe)
+						case model.EdgeRoutesTo:
+							evalRoutesTo(pe.From)
+						}
 					}
-					changed = true
-				}
-			} else if c.sev == model.ImpactDegraded {
-				if !failed[c.id] && (!exists || prev.Severity != model.ImpactDegraded) {
-					degraded[c.id] = true
-					if _, hasD := depthOf[c.id]; !hasD {
-						depthOf[c.id] = c.depth
-					}
-					impactMap[c.id] = model.ImpactItem{
-						EntityID:    ent.ID,
-						Name:        ent.Name,
-						Kind:        ent.Kind,
-						Criticality: ent.Criticality,
-						Severity:    model.ImpactDegraded,
-						Reason:      c.reason,
-						Depth:       c.depth,
-					}
-					changed = true
 				}
 			}
 		}
 
-		if !changed {
-			break
+		for _, e := range g.incoming[u] {
+			switch e.Kind {
+			case model.EdgeRunsOn:
+				evalRunsOn(e.From)
+			case model.EdgeRoutesTo:
+				evalRoutesTo(e.From)
+			case model.EdgeDependsOn, model.EdgeMounts:
+				evalDepEdge(e)
+			case model.EdgeReplicatesTo:
+				if uFailed && failed[e.From] {
+					for _, pe := range g.incoming[e.From] {
+						switch pe.Kind {
+						case model.EdgeDependsOn, model.EdgeMounts:
+							evalDepEdge(pe)
+						case model.EdgeRoutesTo:
+							evalRoutesTo(pe.From)
+						}
+					}
+				}
+			}
 		}
 	}
 
@@ -336,7 +365,7 @@ func (g *MergedGraph) AnalyzeImpact(targetID, action string) (*model.ImpactRepor
 		return report.QuorumEffects[i].ClusterID < report.QuorumEffects[j].ClusterID
 	})
 
-	// Evaluate matching guardrails and gather linked runbooks.
+	// Evaluate matching guardrails (including blast-radius inheritance) and gather linked runbooks.
 	evals, rbs := g.evaluateGuardrailsWithImpact(target, action, report)
 	report.Guardrails = evals
 	report.Runbooks = rbs
@@ -346,6 +375,9 @@ func (g *MergedGraph) AnalyzeImpact(targetID, action string) (*model.ImpactRepor
 
 // FindSPOFs ranks every infrastructure entity whose simulated single failure causes OUTAGE to at least one other entity.
 func (g *MergedGraph) FindSPOFs() *model.SPOFReport {
+	if g.spofCache != nil {
+		return g.spofCache
+	}
 	var entries []model.SPOFEntry
 	for _, ent := range g.SortedEntities() {
 		switch ent.Kind {
@@ -359,7 +391,17 @@ func (g *MergedGraph) FindSPOFs() *model.SPOFReport {
 		var outages []string
 		var critOutages []string
 		degraded := 0
-		for _, item := range append(append([]model.ImpactItem(nil), rep.Direct...), rep.Transitive...) {
+		for _, item := range rep.Direct {
+			if item.Severity == model.ImpactOutage {
+				outages = append(outages, item.EntityID)
+				if item.Criticality == model.CriticalityCritical {
+					critOutages = append(critOutages, item.EntityID)
+				}
+			} else if item.Severity == model.ImpactDegraded {
+				degraded++
+			}
+		}
+		for _, item := range rep.Transitive {
 			if item.Severity == model.ImpactOutage {
 				outages = append(outages, item.EntityID)
 				if item.Criticality == model.CriticalityCritical {
@@ -398,10 +440,11 @@ func (g *MergedGraph) FindSPOFs() *model.SPOFReport {
 		return entries[i].EntityID < entries[j].EntityID
 	})
 
-	return &model.SPOFReport{
+	g.spofCache = &model.SPOFReport{
 		Count:   len(entries),
 		Entries: entries,
 	}
+	return g.spofCache
 }
 
 func isVotingMemberEdge(e model.Edge) bool {

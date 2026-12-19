@@ -44,7 +44,7 @@ qm list 2>/dev/null || true
 echo "===SEC:qmcfg==="
 for id in $(qm list 2>/dev/null | awk 'NR>1 {print $1}'); do
   echo ">>>VM:$id"
-  qm config "$id" 2>/dev/null | grep -E "^(name|cores|memory|balloon|net0|onboot|hostpci|scsi0|scsi1|ostype):" || true
+  qm config "$id" 2>/dev/null | grep -E "^(name|cores|memory|balloon|net[0-9]*|onboot|hostpci[0-9]*|scsi[0-9]*|ostype):" || true
 done
 echo "===SEC:pct==="
 pct list 2>/dev/null || true

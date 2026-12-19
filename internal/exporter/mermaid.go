@@ -12,34 +12,38 @@ import (
 // ExportMermaid renders a MergedGraph as a deterministic Mermaid flowchart TB.
 func ExportMermaid(g *graph.MergedGraph, projectName string) string {
 	groups := make(map[string][]*model.Entity)
+	var entityIDs []string
 	for _, e := range g.SortedEntities() {
 		if e.Kind == model.KindRunbook {
 			continue
 		}
+		entityIDs = append(entityIDs, e.ID)
 		layer := e.Layer
 		if layer == "" {
 			layer = string(e.Kind)
 		}
 		groups[layer] = append(groups[layer], e)
 	}
+	identOf := buildUniqueIdents(entityIDs)
 
 	var layers []string
 	for l := range groups {
 		layers = append(layers, l)
 	}
 	sort.Strings(layers)
+	layerIdentOf := buildUniqueIdents(layers)
 
 	var b strings.Builder
 	b.WriteString("flowchart TB\n")
 	if projectName != "" {
-		b.WriteString(fmt.Sprintf("  %%%% %s\n", projectName))
+		b.WriteString(fmt.Sprintf("  %%%% %s\n", escapeMermaid(projectName)))
 	}
 
 	for _, layer := range layers {
-		sgID := "sg_" + likeC4Ident(layer)
+		sgID := "sg_" + layerIdentOf[layer]
 		b.WriteString(fmt.Sprintf("  subgraph %s[\"%s\"]\n", sgID, escapeMermaid(strings.ToUpper(layer))))
 		for _, e := range groups[layer] {
-			nid := "n_" + likeC4Ident(e.ID)
+			nid := "n_" + identOf[e.ID]
 			label := fmt.Sprintf("%s (%s)", e.Name, e.Kind)
 			if len(e.Addresses) > 0 {
 				label += " - " + e.Addresses[0]
@@ -60,8 +64,8 @@ func ExportMermaid(g *graph.MergedGraph, projectName string) string {
 		if g.Entities[edge.To].Kind == model.KindRunbook {
 			continue
 		}
-		from := "n_" + likeC4Ident(edge.From)
-		to := "n_" + likeC4Ident(edge.To)
+		from := "n_" + identOf[edge.From]
+		to := "n_" + identOf[edge.To]
 		lbl := string(edge.Kind)
 		if edge.Label != "" {
 			lbl = fmt.Sprintf("%s: %s", edge.Kind, edge.Label)
@@ -77,6 +81,7 @@ func ExportMermaid(g *graph.MergedGraph, projectName string) string {
 
 func escapeMermaid(s string) string {
 	s = strings.ReplaceAll(s, `"`, `'`)
+	s = strings.ReplaceAll(s, "\r\n", " ")
 	s = strings.ReplaceAll(s, "\n", " ")
 	return s
 }

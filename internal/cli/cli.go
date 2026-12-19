@@ -80,7 +80,7 @@ func Run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 			fmt.Fprintf(stderr, "error: %v\n", err)
 			return 1
 		}
-		errs := model.ValidateIntent(proj.Intent)
+		errs := model.ValidateIntentWithObserved(proj.Intent, proj.Observed)
 		if len(errs) > 0 {
 			for _, e := range errs {
 				fmt.Fprintf(stderr, "validation error: %s\n", e.Error())
@@ -107,14 +107,32 @@ func Run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		for _, e := range errs {
 			fmt.Fprintf(stderr, "warning: %v\n", e)
 		}
-		if *colName != "" && proj.Observed != nil && len(state.Fragments) > 0 {
-			// Merge updated fragment(s) into existing observed state so other collectors are preserved.
+		if len(state.Fragments) == 0 && len(errs) > 0 {
+			// Do not overwrite cached observed state when collector(s) failed or name was invalid.
+			fmt.Fprintf(stderr, "error: discovery produced no new fragments; existing observed state preserved\n")
+			return 1
+		}
+		if proj.Observed != nil && (*colName != "" || len(errs) > 0) {
+			// Merge updated fragment(s) into existing observed state so unaffected/failed collectors are preserved.
 			replaced := make(map[string]bool, len(state.Fragments))
 			for _, f := range state.Fragments {
 				replaced[f.Collector] = true
 			}
+			enabled := make(map[string]bool, len(proj.Config.Collectors))
+			for _, cc := range proj.Config.Collectors {
+				if cc.Enabled {
+					enabled[cc.Name] = true
+				}
+			}
 			for _, existing := range proj.Observed.Fragments {
-				if !replaced[existing.Collector] && existing.Collector != *colName {
+				if replaced[existing.Collector] {
+					continue
+				}
+				if *colName != "" {
+					if existing.Collector != *colName {
+						state.Fragments = append(state.Fragments, existing)
+					}
+				} else if enabled[existing.Collector] {
 					state.Fragments = append(state.Fragments, existing)
 				}
 			}
@@ -128,6 +146,9 @@ func Run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 			totalEnt += len(f.Entities)
 		}
 		fmt.Fprintf(stdout, "Collected %d fragment(s), %d entities -> .ithildin/state/observed.json\n", len(state.Fragments), totalEnt)
+		if *colName != "" && len(errs) > 0 {
+			return 1
+		}
 		if len(errs) > 0 && len(state.Fragments) == 0 {
 			return 1
 		}
@@ -566,7 +587,7 @@ func loadAndReconcile(dir string, walkUp bool) (*loader.ProjectData, *graph.Merg
 	if err != nil {
 		return nil, nil, err
 	}
-	if errs := model.ValidateIntent(proj.Intent); len(errs) > 0 {
+	if errs := model.ValidateIntentWithObserved(proj.Intent, proj.Observed); len(errs) > 0 {
 		return nil, nil, fmt.Errorf("intent validation failed: %s", errs[0].Error())
 	}
 	return proj, graph.ReconcileWithConfig(proj.Intent, proj.Observed, &proj.Config.Drift), nil

@@ -54,3 +54,18 @@ func TestInitAndLoadProject(t *testing.T) {
 		t.Fatalf("expected 1 observed fragment after reload")
 	}
 }
+
+func TestStrictYAMLRejectsUnknownFields(t *testing.T) {
+	dir := t.TempDir()
+	if err := InitProject(dir, "strict-demo"); err != nil {
+		t.Fatalf("InitProject failed: %v", err)
+	}
+	typoFile := filepath.Join(dir, ".ithildin", "intent", "typo.yaml")
+	content := "apiVersion: ithildin/v1\nentities:\n  - id: host:t\n    kind: host\n    name: T\n    critcality: critical\n"
+	if err := os.WriteFile(typoFile, []byte(content), 0o644); err != nil {
+		t.Fatalf("write failed: %v", err)
+	}
+	if _, err := LoadProject(dir, false); err == nil {
+		t.Fatal("expected LoadProject to reject unknown YAML field 'critcality'")
+	}
+}

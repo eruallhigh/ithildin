@@ -82,3 +82,27 @@ func TestValidateIntent_CatchesErrors(t *testing.T) {
 		}
 	}
 }
+
+func TestValidateIntentWithObservedAllowsObservedEdgeTarget(t *testing.T) {
+	doc := &IntentDocument{
+		APIVersion: SchemaVersion,
+		Entities: []Entity{
+			{ID: "wl:web", Kind: KindWorkload, Name: "Web"},
+		},
+		Edges: []Edge{
+			{From: "wl:web", To: "workload:default/redis", Kind: EdgeDependsOn},
+		},
+	}
+	obs := &ObservedState{
+		Fragments: []GraphFragment{{
+			Collector: "k8s",
+			Entities:  []Entity{{ID: "workload:default/redis", Kind: KindWorkload, Name: "redis"}},
+		}},
+	}
+	if errs := ValidateIntent(doc); len(errs) == 0 {
+		t.Fatal("expected error without observed state")
+	}
+	if errs := ValidateIntentWithObserved(doc, obs); len(errs) != 0 {
+		t.Fatalf("expected intent edge to observed entity to validate, got: %v", errs)
+	}
+}

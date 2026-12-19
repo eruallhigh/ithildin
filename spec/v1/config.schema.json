@@ -3,11 +3,13 @@
   "$id": "https://github.com/mikel/ithildin/spec/v1/config.schema.json",
   "title": "ithildin/v1 Config (.ithildin/config.yaml)",
   "type": "object",
+  "additionalProperties": false,
   "required": ["apiVersion", "project"],
   "properties": {
     "apiVersion": { "const": "ithildin/v1" },
     "project": {
       "type": "object",
+      "additionalProperties": false,
       "required": ["name"],
       "properties": {
         "name": { "type": "string", "minLength": 1 },
@@ -16,6 +18,7 @@
     },
     "drift": {
       "type": "object",
+      "additionalProperties": false,
       "properties": {
         "ignore_unmanaged_kinds": {
           "type": "array",
@@ -31,6 +34,7 @@
       "type": "array",
       "items": {
         "type": "object",
+        "additionalProperties": false,
         "required": ["name", "type", "enabled"],
         "properties": {
           "name": { "type": "string", "minLength": 1 },
@@ -44,6 +48,7 @@
       "type": "array",
       "items": {
         "type": "object",
+        "additionalProperties": false,
         "required": ["name", "format", "output"],
         "properties": {
           "name": { "type": "string", "minLength": 1 },
@@ -56,6 +61,9 @@
           }
         }
       }
+    },
+    "exporters": {
+      "type": "object"
     }
   }
 }

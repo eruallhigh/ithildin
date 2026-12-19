@@ -133,3 +133,30 @@ func TestMCPServer_HotReload(t *testing.T) {
 		t.Fatalf("expected graceful isError response, got: %s", out.String())
 	}
 }
+
+func TestMCPServer_NotificationAndTypeValidation(t *testing.T) {
+	g := graph.Reconcile(&model.IntentDocument{
+		APIVersion: model.SchemaVersion,
+		Entities:   []model.Entity{{ID: "host:a", Kind: model.KindHost, Name: "A"}},
+	}, nil)
+	srv := NewServer("0.1.0-test", g)
+	reqs := strings.Join([]string{
+		`{"jsonrpc":"2.0","method":"some/unknown/notification"}`,
+		`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"ithildin_get_entity","arguments":{"id":"host:a","depth":"2"}}}`,
+		`{"jsonrpc":"2.0","id":null,"method":"ping"}`,
+	}, "\n") + "\n"
+	var out bytes.Buffer
+	if err := srv.Serve(strings.NewReader(reqs), &out); err != nil {
+		t.Fatalf("Serve failed: %v", err)
+	}
+	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
+	if len(lines) != 2 {
+		t.Fatalf("expected 2 responses (unknown notification skipped, id:null answered), got %d:\n%s", len(lines), out.String())
+	}
+	if !strings.Contains(lines[0], `"isError":true`) || !strings.Contains(lines[0], "must be an integer") {
+		t.Fatalf("expected integer type error for string depth, got %s", lines[0])
+	}
+	if !strings.Contains(lines[1], `"id":null`) {
+		t.Fatalf("expected id:null echoed for explicit null id request, got %s", lines[1])
+	}
+}
