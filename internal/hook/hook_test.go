@@ -132,3 +132,86 @@ func TestEvaluateCommand(t *testing.T) {
 		})
 	}
 }
+
+func TestEvaluateCommand_MainstreamDevOps(t *testing.T) {
+	intent := &model.IntentDocument{
+		APIVersion: model.SchemaVersion,
+		Entities: []model.Entity{
+			{
+				ID:          "database:tf:aws_db_instance/main",
+				Kind:        model.KindDatabase,
+				Name:        "prod-db",
+				Layer:       "data",
+				Status:      model.StatusHealthy,
+				Criticality: model.CriticalityCritical,
+				Attributes:  map[string]any{"terraform_address": "aws_db_instance.main"},
+			},
+			{
+				ID:          "workload:prod/payments",
+				Kind:        model.KindWorkload,
+				Name:        "payments",
+				Layer:       "platform",
+				Status:      model.StatusHealthy,
+				Criticality: model.CriticalityCritical,
+			},
+			{
+				ID:          "storage:compose:pgdata",
+				Kind:        model.KindStorage,
+				Name:        "pgdata",
+				Layer:       "data",
+				Status:      model.StatusHealthy,
+				Criticality: model.CriticalityCritical,
+			},
+			{
+				ID:          "code:compose:db",
+				Kind:        model.KindCodeUnit,
+				Name:        "db",
+				Layer:       "code",
+				Status:      model.StatusHealthy,
+				Criticality: model.CriticalityCritical,
+			},
+		},
+		Edges: []model.Edge{
+			{From: "workload:prod/payments", To: "database:tf:aws_db_instance/main", Kind: model.EdgeDependsOn},
+			{From: "code:compose:db", To: "storage:compose:pgdata", Kind: model.EdgeMounts},
+		},
+		Guardrails: []model.Guardrail{
+			{
+				ID:        "gr:protect-payments",
+				Name:      "Protect payments release",
+				Severity:  "block",
+				AppliesTo: model.GuardrailSelector{EntityIDs: []string{"workload:prod/payments"}},
+				Actions:   []string{"delete"},
+				Message:   "Never uninstall payments without change approval.",
+			},
+		},
+	}
+	g := graph.Reconcile(intent, nil)
+
+	cases := []struct {
+		name        string
+		cmd         string
+		wantDec     string
+		wantBlocked bool
+	}{
+		{"terraform destroy target blocked", "terraform -chdir=infra destroy -target=aws_db_instance.main -auto-approve", "BLOCK", true},
+		{"tofu full destroy blocked", "tofu destroy -auto-approve", "BLOCK", true},
+		{"terraform apply -destroy blocked", "terraform apply -destroy -target aws_db_instance.main", "BLOCK", true},
+		{"terraform plan allowed", "terraform plan -out=tfplan", "PASS", false},
+		{"helm uninstall blocked", "helm uninstall payments -n prod", "BLOCK", true},
+		{"helm list allowed", "helm list -A", "PASS", false},
+		{"docker compose down -v blocked", "docker compose -f compose.yaml down -v", "BLOCK", true},
+		{"docker compose down without -v allowed", "docker compose down", "PASS", false},
+		{"docker volume rm blocked", "docker volume rm pgdata", "BLOCK", true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			res := EvaluateCommand(g, tc.cmd, false)
+			if res.Decision != tc.wantDec || res.Blocked != tc.wantBlocked {
+				t.Fatalf("cmd=%q: got decision=%s blocked=%v (reason=%q), want %s blocked=%v",
+					tc.cmd, res.Decision, res.Blocked, res.Reason, tc.wantDec, tc.wantBlocked)
+			}
+		})
+	}
+}

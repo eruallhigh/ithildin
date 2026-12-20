@@ -68,7 +68,30 @@ type UnmappedChange struct {
 type tfPlanDocument struct {
 	FormatVersion   string             `json:"format_version"`
 	PriorState      json.RawMessage    `json:"prior_state"`
+	Configuration   *tfConfiguration   `json:"configuration"`
 	ResourceChanges []tfResourceChange `json:"resource_changes"`
+}
+
+type tfConfiguration struct {
+	RootModule *tfConfigModule `json:"root_module"`
+}
+
+type tfConfigModule struct {
+	Resources   []tfConfigResource      `json:"resources"`
+	ModuleCalls map[string]tfModuleCall `json:"module_calls"`
+}
+
+type tfModuleCall struct {
+	Module *tfConfigModule `json:"module"`
+}
+
+type tfConfigResource struct {
+	Address     string         `json:"address"`
+	Mode        string         `json:"mode"`
+	Type        string         `json:"type"`
+	Name        string         `json:"name"`
+	Expressions map[string]any `json:"expressions"`
+	DependsOn   []string       `json:"depends_on"`
 }
 
 type tfResourceChange struct {
@@ -95,7 +118,7 @@ func AnalyzeTerraformPlan(baseGraph *graph.MergedGraph, planJSON []byte) (*Repor
 		return nil, fmt.Errorf("input does not look like a Terraform/OpenTofu plan JSON (missing format_version and resource_changes)")
 	}
 
-	g, sourceMode, err := buildAnalysisGraph(baseGraph, doc.PriorState)
+	g, sourceMode, err := buildAnalysisGraph(baseGraph, doc.PriorState, doc.Configuration)
 	if err != nil {
 		return nil, err
 	}
@@ -252,7 +275,7 @@ func AnalyzeTerraformPlan(baseGraph *graph.MergedGraph, planJSON []byte) (*Repor
 	return report, nil
 }
 
-func buildAnalysisGraph(baseGraph *graph.MergedGraph, priorStateRaw json.RawMessage) (*graph.MergedGraph, string, error) {
+func buildAnalysisGraph(baseGraph *graph.MergedGraph, priorStateRaw json.RawMessage, cfg *tfConfiguration) (*graph.MergedGraph, string, error) {
 	var priorFrag *model.GraphFragment
 	if len(priorStateRaw) > 0 && string(priorStateRaw) != "null" {
 		frag, err := collector.ParseTerraformStateBytes("terraform-plan", [][]byte{priorStateRaw})
@@ -260,6 +283,10 @@ func buildAnalysisGraph(baseGraph *graph.MergedGraph, priorStateRaw json.RawMess
 			return nil, "", fmt.Errorf("parse plan prior_state: %w", err)
 		}
 		priorFrag = frag
+	}
+
+	if priorFrag != nil && cfg != nil && cfg.RootModule != nil {
+		augmentFragmentWithConfigRefs(priorFrag, cfg.RootModule)
 	}
 
 	if baseGraph == nil {
@@ -301,6 +328,186 @@ func buildAnalysisGraph(baseGraph *graph.MergedGraph, priorStateRaw json.RawMess
 	augmented.DefaultOnImpact = baseGraph.DefaultOnImpact
 	augmented.ObservedAt = baseGraph.ObservedAt
 	return augmented, "project", nil
+}
+
+// augmentFragmentWithConfigRefs extracts implicit dependencies from Terraform plan
+// `configuration.root_module.resources[].expressions.*.references` and explicit `depends_on`,
+// wiring depends_on / routes_to edges onto matching entities in priorFrag.
+func augmentFragmentWithConfigRefs(frag *model.GraphFragment, root *tfConfigModule) {
+	if frag == nil || root == nil || len(frag.Entities) == 0 {
+		return
+	}
+	// Map base resource address (without [index]) and exact address -> entity IDs.
+	addrToIDs := make(map[string][]string)
+	entityKind := make(map[string]model.EntityKind, len(frag.Entities))
+	for _, ent := range frag.Entities {
+		entityKind[ent.ID] = ent.Kind
+		if ent.Attributes == nil {
+			continue
+		}
+		addr, _ := ent.Attributes["terraform_address"].(string)
+		if addr == "" {
+			continue
+		}
+		addrToIDs[addr] = append(addrToIDs[addr], ent.ID)
+		if idx := strings.IndexByte(addr, '['); idx > 0 {
+			base := addr[:idx]
+			addrToIDs[base] = append(addrToIDs[base], ent.ID)
+		}
+	}
+
+	type edgeKey struct {
+		from string
+		to   string
+		kind model.EdgeKind
+	}
+	seen := make(map[edgeKey]bool, len(frag.Edges))
+	for _, e := range frag.Edges {
+		seen[edgeKey{e.From, e.To, e.Kind}] = true
+	}
+
+	var walk func(prefix string, mod *tfConfigModule)
+	walk = func(prefix string, mod *tfConfigModule) {
+		if mod == nil {
+			return
+		}
+		for _, r := range mod.Resources {
+			if r.Mode != "" && r.Mode != "managed" {
+				continue
+			}
+			fullAddr := r.Address
+			if fullAddr == "" && r.Type != "" && r.Name != "" {
+				fullAddr = r.Type + "." + r.Name
+			}
+			if prefix != "" && !strings.HasPrefix(fullAddr, prefix+".") {
+				fullAddr = prefix + "." + fullAddr
+			}
+			srcIDs := addrToIDs[fullAddr]
+			if len(srcIDs) == 0 {
+				continue
+			}
+
+			var refs []string
+			refs = append(refs, r.DependsOn...)
+			collectExprRefs(r.Expressions, &refs)
+
+			for _, ref := range refs {
+				refAddr := normalizeTFRef(prefix, ref)
+				if refAddr == "" || refAddr == fullAddr {
+					continue
+				}
+				dstIDs := addrToIDs[refAddr]
+				for _, srcID := range srcIDs {
+					kind := model.EdgeDependsOn
+					if entityKind[srcID] == model.KindRoute {
+						kind = model.EdgeRoutesTo
+					}
+					for _, dstID := range dstIDs {
+						if srcID == dstID {
+							continue
+						}
+						k := edgeKey{srcID, dstID, kind}
+						if seen[k] {
+							continue
+						}
+						seen[k] = true
+						frag.Edges = append(frag.Edges, model.Edge{From: srcID, To: dstID, Kind: kind})
+					}
+				}
+			}
+		}
+		callNames := make([]string, 0, len(mod.ModuleCalls))
+		for name := range mod.ModuleCalls {
+			callNames = append(callNames, name)
+		}
+		sort.Strings(callNames)
+		for _, name := range callNames {
+			call := mod.ModuleCalls[name]
+			if call.Module == nil {
+				continue
+			}
+			nextPrefix := "module." + name
+			if prefix != "" {
+				nextPrefix = prefix + ".module." + name
+			}
+			walk(nextPrefix, call.Module)
+		}
+	}
+	walk("", root)
+
+	sort.Slice(frag.Edges, func(i, j int) bool {
+		if frag.Edges[i].From != frag.Edges[j].From {
+			return frag.Edges[i].From < frag.Edges[j].From
+		}
+		if frag.Edges[i].To != frag.Edges[j].To {
+			return frag.Edges[i].To < frag.Edges[j].To
+		}
+		return frag.Edges[i].Kind < frag.Edges[j].Kind
+	})
+}
+
+func collectExprRefs(v any, out *[]string) {
+	switch t := v.(type) {
+	case map[string]any:
+		if rawRefs, ok := t["references"].([]any); ok {
+			for _, item := range rawRefs {
+				if s, ok := item.(string); ok && s != "" {
+					*out = append(*out, s)
+				}
+			}
+		}
+		for k, val := range t {
+			if k == "references" {
+				continue
+			}
+			collectExprRefs(val, out)
+		}
+	case []any:
+		for _, item := range t {
+			collectExprRefs(item, out)
+		}
+	}
+}
+
+// normalizeTFRef reduces a Terraform expression reference such as
+// "aws_db_instance.main.endpoint" or "aws_instance.app[0].private_ip" to its resource address.
+func normalizeTFRef(modulePrefix, ref string) string {
+	ref = strings.TrimSpace(ref)
+	if ref == "" {
+		return ""
+	}
+	parts := strings.Split(ref, ".")
+	if len(parts) < 2 {
+		return ""
+	}
+	switch parts[0] {
+	case "var", "local", "data", "path", "terraform", "each", "count", "self":
+		return ""
+	}
+	// Preserve module.<name> prefixes if present, then take <type>.<name> (stripping any [idx] or trailing attributes).
+	i := 0
+	var out []string
+	for i+1 < len(parts) && parts[i] == "module" {
+		out = append(out, "module", parts[i+1])
+		i += 2
+	}
+	if i+1 >= len(parts) {
+		return ""
+	}
+	rtype := parts[i]
+	rname := parts[i+1]
+	if idx := strings.IndexByte(rname, '['); idx > 0 {
+		rname = rname[:idx]
+	}
+	if rtype == "" || rname == "" {
+		return ""
+	}
+	out = append(out, rtype, rname)
+	addr := strings.Join(out, ".")
+	if modulePrefix != "" && !strings.HasPrefix(addr, "module.") {
+		addr = modulePrefix + "." + addr
+	}
+	return addr
 }
 
 func classifyPlanActions(actions []string) string {

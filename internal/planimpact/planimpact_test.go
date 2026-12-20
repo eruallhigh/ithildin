@@ -207,3 +207,55 @@ func TestAnalyzeTerraformPlanCrossLayerWithProjectGuardrail(t *testing.T) {
 		t.Errorf("expected runbook rb:rds-replace, got %+v", ch.Runbooks)
 	}
 }
+
+func TestAnalyzeTerraformPlanImplicitConfigurationReferences(t *testing.T) {
+	// No depends_on in prior_state; dependency comes purely from configuration.root_module expressions.references.
+	plan := `{
+  "format_version": "1.2",
+  "prior_state": {
+    "values": {
+      "root_module": {
+        "resources": [
+          {"address": "aws_db_instance.main", "mode": "managed", "type": "aws_db_instance", "name": "main", "values": {"id": "db-1", "identifier": "prod-db"}},
+          {"address": "aws_ecs_service.api", "mode": "managed", "type": "aws_ecs_service", "name": "api", "values": {"id": "svc-1", "name": "payments-api"}},
+          {"address": "aws_route53_record.app", "mode": "managed", "type": "aws_route53_record", "name": "app", "values": {"id": "r-1", "fqdn": "api.example.com"}}
+        ]
+      }
+    }
+  },
+  "configuration": {
+    "root_module": {
+      "resources": [
+        {
+          "address": "aws_ecs_service.api",
+          "mode": "managed",
+          "type": "aws_ecs_service",
+          "name": "api",
+          "expressions": {
+            "env": {"references": ["aws_db_instance.main.endpoint", "var.region"]}
+          }
+        },
+        {
+          "address": "aws_route53_record.app",
+          "mode": "managed",
+          "type": "aws_route53_record",
+          "name": "app",
+          "expressions": {
+            "records": {"references": ["aws_ecs_service.api.id"]}
+          }
+        }
+      ]
+    }
+  },
+  "resource_changes": [
+    {"address": "aws_db_instance.main", "mode": "managed", "type": "aws_db_instance", "name": "main", "change": {"actions": ["delete"]}}
+  ]
+}`
+	rep, err := AnalyzeTerraformPlan(nil, []byte(plan))
+	if err != nil {
+		t.Fatalf("AnalyzeTerraformPlan failed: %v", err)
+	}
+	if rep.Summary.TotalOutages != 2 || rep.Decision != "WARN" {
+		t.Fatalf("expected 2 outages via implicit configuration refs (api + route) and WARN, got summary=%+v decision=%s", rep.Summary, rep.Decision)
+	}
+}

@@ -292,3 +292,37 @@ func TestCLI_PlanImpact(t *testing.T) {
 		t.Fatalf("expected JSON decision WARN, got %s", out.String())
 	}
 }
+
+func TestCLI_InitAuto(t *testing.T) {
+	dir := t.TempDir()
+	tfState := `{
+  "version": 4,
+  "resources": [
+    {"mode": "managed", "type": "aws_db_instance", "name": "main", "instances": [{"attributes": {"id": "db-1", "identifier": "prod-db"}}]},
+    {"mode": "managed", "type": "aws_ecs_service", "name": "api", "instances": [{"attributes": {"id": "svc-1", "name": "api"}, "dependencies": ["aws_db_instance.main"]}]}
+  ]
+}`
+	_ = os.MkdirAll(filepath.Join(dir, "infra"), 0o755)
+	_ = os.WriteFile(filepath.Join(dir, "infra", "terraform.tfstate"), []byte(tfState), 0o644)
+	_ = os.WriteFile(filepath.Join(dir, "compose.yaml"), []byte("services:\n  web:\n    image: nginx:1\n    volumes:\n      - data:/data\nvolumes:\n  data: {}\n"), 0o644)
+
+	var out, errBuf bytes.Buffer
+	if code := Run([]string{"--dir", dir, "init", "--auto", "--name", "auto-demo"}, strings.NewReader(""), &out, &errBuf); code != 0 {
+		t.Fatalf("init --auto failed: code=%d out=%q err=%q", code, out.String(), errBuf.String())
+	}
+	if !strings.Contains(out.String(), "terraform") || !strings.Contains(out.String(), "Discovered & adopted") {
+		t.Fatalf("unexpected init --auto output: %s", out.String())
+	}
+
+	// Validate and drift should both pass cleanly immediately after init --auto.
+	out.Reset()
+	errBuf.Reset()
+	if code := Run([]string{"--dir", dir, "validate"}, strings.NewReader(""), &out, &errBuf); code != 0 {
+		t.Fatalf("validate after init --auto failed: code=%d out=%q err=%q", code, out.String(), errBuf.String())
+	}
+	out.Reset()
+	errBuf.Reset()
+	if code := Run([]string{"--dir", dir, "drift"}, strings.NewReader(""), &out, &errBuf); code != 0 {
+		t.Fatalf("drift after init --auto expected clean (0), got code=%d out=%q err=%q", code, out.String(), errBuf.String())
+	}
+}

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"sort"
@@ -357,4 +358,109 @@ guardrails:
 		}
 	}
 	return nil
+}
+
+// AutoDetectCollectors scans targetDir for Terraform state files and repository manifests
+// and returns a tailored list of enabled built-in collectors.
+func AutoDetectCollectors(targetDir string) ([]model.CollectorConfig, []string) {
+	abs, err := filepath.Abs(targetDir)
+	if err != nil {
+		abs = targetDir
+	}
+	skip := map[string]bool{
+		".git": true, ".ithildin": true, ".terraform": true,
+		"node_modules": true, "vendor": true, "bin": true, "dist": true, "build": true,
+	}
+	var tfStates []string
+	hasRepoArtifacts := false
+
+	_ = filepath.WalkDir(abs, func(path string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return nil
+		}
+		if d.IsDir() {
+			if skip[d.Name()] {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		rel, err := filepath.Rel(abs, path)
+		if err != nil {
+			return nil
+		}
+		rel = filepath.ToSlash(rel)
+		lower := strings.ToLower(d.Name())
+		switch {
+		case strings.HasSuffix(lower, ".tfstate"):
+			tfStates = append(tfStates, rel)
+		case lower == "go.mod" || lower == "package.json" || lower == "pyproject.toml" ||
+			lower == "docker-compose.yml" || lower == "docker-compose.yaml" ||
+			lower == "compose.yml" || lower == "compose.yaml" ||
+			strings.HasSuffix(lower, ".yaml") || strings.HasSuffix(lower, ".yml"):
+			hasRepoArtifacts = true
+		}
+		return nil
+	})
+	sort.Strings(tfStates)
+
+	var collectors []model.CollectorConfig
+	var notes []string
+	if len(tfStates) > 0 {
+		pathsAny := make([]any, 0, len(tfStates))
+		for _, p := range tfStates {
+			pathsAny = append(pathsAny, p)
+		}
+		collectors = append(collectors, model.CollectorConfig{
+			Name:    "terraform",
+			Type:    "terraform",
+			Enabled: true,
+			Target:  map[string]any{"paths": pathsAny},
+		})
+		notes = append(notes, fmt.Sprintf("terraform (%d state file(s): %s)", len(tfStates), strings.Join(tfStates, ", ")))
+	}
+	if hasRepoArtifacts || len(collectors) == 0 {
+		collectors = append(collectors, model.CollectorConfig{
+			Name:    "repo",
+			Type:    "git-repo",
+			Enabled: true,
+			Target:  map[string]any{"path": "."},
+		})
+		notes = append(notes, "git-repo (code modules, Compose, K8s manifests)")
+	}
+	return collectors, notes
+}
+
+// InitProjectAuto scaffolds .ithildin/ with auto-detected collectors and no placeholder topology.yaml.
+func InitProjectAuto(targetDir, projectName string) ([]string, error) {
+	abs, err := filepath.Abs(targetDir)
+	if err != nil {
+		return nil, err
+	}
+	if projectName == "" {
+		projectName = filepath.Base(abs)
+	}
+	if err := InitProjectWithOptions(abs, projectName, true); err != nil {
+		return nil, err
+	}
+	collectors, notes := AutoDetectCollectors(abs)
+	cfg := model.Config{
+		APIVersion: model.SchemaVersion,
+		Project: model.ProjectMeta{
+			Name:        projectName,
+			Description: "Cross-layer infrastructure and software topology",
+		},
+		Drift: model.DriftConfig{
+			IgnoreUnmanagedKinds: []model.EntityKind{model.KindCodeUnit},
+		},
+		Collectors: collectors,
+	}
+	rawCfg, err := yaml.Marshal(&cfg)
+	if err != nil {
+		return nil, fmt.Errorf("marshal auto config: %w", err)
+	}
+	cfgPath := filepath.Join(abs, DirName, "config.yaml")
+	if err := os.WriteFile(cfgPath, rawCfg, 0o644); err != nil {
+		return nil, fmt.Errorf("write %s: %w", cfgPath, err)
+	}
+	return notes, nil
 }

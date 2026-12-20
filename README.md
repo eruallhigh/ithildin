@@ -21,7 +21,10 @@ go install github.com/eruallhigh/ithildin/cmd/ithildin@latest
 # Or build from source
 make build
 
-# Scaffold .ithildin/ in any repository
+# Zero-config onboarding: auto-detect Terraform state, Compose, K8s & code, discover, and adopt
+./bin/ithildin init --auto --name my-stack
+
+# Or scaffold an empty starter .ithildin/ in any repository
 ./bin/ithildin init --name my-stack
 
 # Try the built-in generic synthetic example
@@ -122,7 +125,7 @@ Point any MCP-compatible client (Antigravity, Claude Code, Cursor, Codex) at `it
 - `ithildin discover [--collector <name>]` — incremental single-collector updates preserve all other cached collector fragments in `.ithildin/state/observed.json`.
 - `ithildin spofs [--all] [--json]` — filters out HA-absorbed replication peers, surviving quorum-cluster members, and 1:1 leaf route tautologies by default so shared infrastructure bottlenecks stand out. Pass `--all` (or MCP `include_all: true`) for the exhaustive raw list.
 - `ithildin preflight <action> <entity-id>` — supports canonical action aliases (`maintenance`/`maint` → `reboot`/`shutdown`/`drain`/`modify`, `restart`/`poweroff`/`halt`, `evacuate`/`cordon`, `destroy`/`rm`/`decommission`, `edit`/`update`/`upgrade`/`patch`), propagates guardrails across `OUTAGE` blast radius, and never silences `warn` or `block` guardrails to `PASS` on `OUTAGE`/`CRITICAL` impact.
-- `ithildin plan-impact <tfplan.json|-> [--format text|markdown|json] [--fail-on none|warn|block] [-o file]` — evaluates every `update`, `replace`, and `delete` in a `terraform show -json tfplan` / `tofu show -json tfplan` payload. Works **zero-YAML** (synthesizing topology from `prior_state`) or cross-layer against `.ithildin/` intent, guardrails, and runbooks. Exits `3` when the decision violates `--fail-on`.
+- `ithildin plan-impact <tfplan.json|-> [--format text|markdown|json] [--fail-on none|warn|block] [-o file]` — evaluates every `update`, `replace`, and `delete` in a `terraform show -json tfplan` / `tofu show -json tfplan` payload (including implicit dependencies from `configuration.root_module` expression references). Works **zero-YAML** (synthesizing topology from `prior_state`) or cross-layer against `.ithildin/` intent, guardrails, and runbooks. Exits `3` when the decision violates `--fail-on`.
 - `ithildin adopt [-o file] [--force]` (or `ithildin init --from-observed`) — generates starter `.ithildin/intent/discovered.yaml` from `.ithildin/state/observed.json` so existing clusters don't need to be hand-transcribed from scratch.
 - `ithildin summary [--json]` — reports `observed_at`, age, and staleness against `drift.max_observed_age` (default `24h`, supports `12h`, `7d`, etc.). Pair with the `fresh_observation` guardrail check (`max_age: 6h`) to prevent agents from acting on stale snapshots.
 - **Replication failover mode:** `replicates_to` edges default to automatic HA failover; set `attributes: { failover: manual }` (or `async` / `backup` / `cold`, or `auto_failover: false`) on backup replicas so they don't mask hard dependency outages.
@@ -152,7 +155,7 @@ See [`examples/github-actions/terraform-plan-impact.yml`](examples/github-action
 
 ## Best-Effort Enforced Guardrails (PreToolUse Hook)
 
-Turn guardrails from advisory MCP checks into **best-effort enforcement** before an AI agent executes disruptive shell commands (`kubectl [--context ...] drain/cordon/delete [nodes/]<name>`, `ssh ... [--] reboot/shutdown/zpool destroy/qm stop`, heredocs, `timeout`/`nohup`/`nice`/`env`/`watch`/`eval`, `bash -c`, pipes, and `$(...)` substitutions):
+Turn guardrails from advisory MCP checks into **best-effort enforcement** before an AI agent executes disruptive shell commands (`kubectl [--context ...] drain/cordon/delete/scale --replicas=0`, `terraform`/`tofu destroy`, `helm uninstall`, `docker compose down -v`, `docker rm`/`volume rm`, `ssh ... [--] reboot/shutdown/zpool destroy/qm stop`, heredocs, `timeout`/`nohup`/`nice`/`env`/`watch`/`eval`, `bash -c`, pipes, and `$(...)` substitutions):
 
 ```json
 {

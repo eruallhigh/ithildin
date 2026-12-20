@@ -125,52 +125,69 @@ func EvaluateCommand(g *graph.MergedGraph, cmd string, strict bool) *Result {
 	var reasons []string
 
 	for _, det := range actions {
-		ent := ResolveEntity(g, det)
-		if ent == nil {
-			continue
+		var ents []*model.Entity
+		switch det.Target {
+		case "__all_terraform__":
+			for _, e := range g.SortedEntities() {
+				if strings.Contains(e.ID, ":tf:") || (e.Attributes != nil && (e.Attributes["terraform_address"] != nil || e.Attributes["terraform_type"] != nil)) {
+					ents = append(ents, e)
+				}
+			}
+		case "__all_compose_volumes__":
+			for _, e := range g.SortedEntities() {
+				if strings.HasPrefix(e.ID, "storage:compose:") {
+					ents = append(ents, e)
+				}
+			}
+		default:
+			if ent := ResolveEntity(g, det); ent != nil {
+				ents = []*model.Entity{ent}
+			}
 		}
-		key := ent.ID + "::" + det.Action
-		if seen[key] {
-			continue
-		}
-		seen[key] = true
+		for _, ent := range ents {
+			key := ent.ID + "::" + det.Action
+			if seen[key] {
+				continue
+			}
+			seen[key] = true
 
-		rep, err := g.EvaluatePreflight(ent.ID, det.Action)
-		if err != nil {
-			continue
-		}
-		res.Matches = append(res.Matches, Match{
-			Action:    det.Action,
-			EntityID:  ent.ID,
-			Target:    det.Target,
-			SourceCmd: det.SourceCmd,
-			Report:    rep,
-		})
-		if rep.Decision == "BLOCK" {
-			res.Decision = "BLOCK"
-		} else if rep.Decision == "WARN" && res.Decision == "PASS" {
-			res.Decision = "WARN"
-		}
-		if rep.Decision == "BLOCK" || rep.Decision == "WARN" {
-			var grMsgs []string
-			for _, ev := range rep.Guardrails {
-				if ev.Outcome == "BLOCK" || ev.Outcome == "WARN" {
-					grMsgs = append(grMsgs, fmt.Sprintf("[%s] %s: %s", ev.Outcome, ev.GuardrailID, ev.Message))
-				}
+			rep, err := g.EvaluatePreflight(ent.ID, det.Action)
+			if err != nil {
+				continue
 			}
-			if len(grMsgs) > 0 {
-				reasons = append(reasons, fmt.Sprintf("%s on %s (%s): %s", det.Action, ent.ID, rep.Impact, strings.Join(grMsgs, "; ")))
-			} else {
-				reasons = append(reasons, fmt.Sprintf("%s on %s (%s): %s", det.Action, ent.ID, rep.Impact, rep.Decision))
+			res.Matches = append(res.Matches, Match{
+				Action:    det.Action,
+				EntityID:  ent.ID,
+				Target:    det.Target,
+				SourceCmd: det.SourceCmd,
+				Report:    rep,
+			})
+			if rep.Decision == "BLOCK" {
+				res.Decision = "BLOCK"
+			} else if rep.Decision == "WARN" && res.Decision == "PASS" {
+				res.Decision = "WARN"
 			}
-			for _, rb := range rep.Runbooks {
-				line := rb.ID
-				if len(rb.Commands) > 0 {
-					line = fmt.Sprintf("%s: %s", rb.ID, strings.Join(rb.Commands, " && "))
+			if rep.Decision == "BLOCK" || rep.Decision == "WARN" {
+				var grMsgs []string
+				for _, ev := range rep.Guardrails {
+					if ev.Outcome == "BLOCK" || ev.Outcome == "WARN" {
+						grMsgs = append(grMsgs, fmt.Sprintf("[%s] %s: %s", ev.Outcome, ev.GuardrailID, ev.Message))
+					}
 				}
-				if !rbSeen[line] {
-					rbSeen[line] = true
-					res.Runbooks = append(res.Runbooks, line)
+				if len(grMsgs) > 0 {
+					reasons = append(reasons, fmt.Sprintf("%s on %s (%s): %s", det.Action, ent.ID, rep.Impact, strings.Join(grMsgs, "; ")))
+				} else {
+					reasons = append(reasons, fmt.Sprintf("%s on %s (%s): %s", det.Action, ent.ID, rep.Impact, rep.Decision))
+				}
+				for _, rb := range rep.Runbooks {
+					line := rb.ID
+					if len(rb.Commands) > 0 {
+						line = fmt.Sprintf("%s: %s", rb.ID, strings.Join(rb.Commands, " && "))
+					}
+					if !rbSeen[line] {
+						rbSeen[line] = true
+						res.Runbooks = append(res.Runbooks, line)
+					}
 				}
 			}
 		}
@@ -523,21 +540,166 @@ func detectSegment(seg, hostHint string, depth int) []DetectedAction {
 		return detectVirsh(args, seg, hostHint)
 
 	case "docker":
-		if len(args) >= 2 {
-			sub := args[0]
-			name := lastPositional(args[1:])
-			if name == "" {
-				return nil
+		return detectDocker(args, seg, hostHint)
+
+	case "docker-compose":
+		return detectDockerCompose(args, seg, hostHint)
+
+	case "terraform", "tofu":
+		return detectTerraform(args, seg, hostHint)
+
+	case "helm":
+		return detectHelm(args, seg, hostHint)
+	}
+
+	return nil
+}
+
+func detectDocker(args []string, seg, hostHint string) []DetectedAction {
+	if len(args) < 2 {
+		return nil
+	}
+	sub := args[0]
+	switch sub {
+	case "compose":
+		return detectDockerCompose(args[1:], seg, hostHint)
+	case "volume":
+		if len(args) >= 3 && (args[1] == "rm" || args[1] == "remove") {
+			var out []DetectedAction
+			for _, a := range args[2:] {
+				if strings.HasPrefix(a, "-") {
+					continue
+				}
+				out = append(out, DetectedAction{Action: "delete", Target: a, HostHint: hostHint, SourceCmd: seg})
 			}
-			switch sub {
-			case "stop", "kill":
-				return []DetectedAction{{Action: "shutdown", Target: name, HostHint: hostHint, SourceCmd: seg}}
-			case "rm":
-				return []DetectedAction{{Action: "delete", Target: name, HostHint: hostHint, SourceCmd: seg}}
+			return out
+		}
+	case "stop", "kill":
+		if name := lastPositional(args[1:]); name != "" {
+			return []DetectedAction{{Action: "shutdown", Target: name, HostHint: hostHint, SourceCmd: seg}}
+		}
+	case "rm":
+		if name := lastPositional(args[1:]); name != "" {
+			return []DetectedAction{{Action: "delete", Target: name, HostHint: hostHint, SourceCmd: seg}}
+		}
+	}
+	return nil
+}
+
+func detectDockerCompose(args []string, seg, hostHint string) []DetectedAction {
+	composeValueFlags := map[string]bool{"-f": true, "--file": true, "-p": true, "--project-name": true, "--env-file": true, "--profile": true, "--project-directory": true}
+	rest := stripWrapperFlags(args, composeValueFlags)
+	if len(rest) == 0 {
+		return nil
+	}
+	switch rest[0] {
+	case "down":
+		for _, a := range rest[1:] {
+			if a == "-v" || a == "--volumes" || (strings.HasPrefix(a, "-") && !strings.HasPrefix(a, "--") && strings.Contains(a, "v")) {
+				return []DetectedAction{{Action: "delete", Target: "__all_compose_volumes__", HostHint: hostHint, SourceCmd: seg}}
+			}
+		}
+	case "rm":
+		var out []DetectedAction
+		for _, a := range rest[1:] {
+			if strings.HasPrefix(a, "-") {
+				continue
+			}
+			out = append(out, DetectedAction{Action: "delete", Target: a, HostHint: hostHint, SourceCmd: seg})
+		}
+		return out
+	}
+	return nil
+}
+
+func detectTerraform(args []string, seg, hostHint string) []DetectedAction {
+	// Skip leading global flags such as -chdir=...
+	i := 0
+	for i < len(args) && strings.HasPrefix(args[i], "-") {
+		i++
+	}
+	if i >= len(args) {
+		return nil
+	}
+	sub := args[i]
+	subArgs := args[i+1:]
+	isDestroy := sub == "destroy"
+	if sub == "apply" {
+		for _, a := range subArgs {
+			if a == "-destroy" || a == "--destroy" {
+				isDestroy = true
+				break
 			}
 		}
 	}
+	if !isDestroy {
+		return nil
+	}
+	var targets []string
+	for j := 0; j < len(subArgs); j++ {
+		a := subArgs[j]
+		if strings.HasPrefix(a, "-target=") {
+			targets = append(targets, strings.TrimPrefix(a, "-target="))
+		} else if strings.HasPrefix(a, "--target=") {
+			targets = append(targets, strings.TrimPrefix(a, "--target="))
+		} else if (a == "-target" || a == "--target") && j+1 < len(subArgs) {
+			targets = append(targets, subArgs[j+1])
+			j++
+		}
+	}
+	if len(targets) == 0 {
+		return []DetectedAction{{Action: "delete", Target: "__all_terraform__", HostHint: hostHint, SourceCmd: seg}}
+	}
+	var out []DetectedAction
+	for _, t := range targets {
+		t = strings.Trim(t, `"'`)
+		if t != "" {
+			out = append(out, DetectedAction{Action: "delete", Target: t, HostHint: hostHint, SourceCmd: seg})
+		}
+	}
+	return out
+}
 
+func detectHelm(args []string, seg, hostHint string) []DetectedAction {
+	helmValueFlags := map[string]bool{
+		"--kube-context": true, "--kubeconfig": true, "--kube-apiserver": true,
+		"--kube-token": true, "--kube-as-user": true, "--kube-as-group": true,
+		"--timeout": true, "--description": true,
+	}
+	ns := ""
+	var pos []string
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "-n" || a == "--namespace" {
+			if i+1 < len(args) {
+				ns = args[i+1]
+				i++
+			}
+			continue
+		}
+		if strings.HasPrefix(a, "--namespace=") {
+			ns = strings.TrimPrefix(a, "--namespace=")
+			continue
+		}
+		if strings.HasPrefix(a, "-") {
+			if !strings.Contains(a, "=") && helmValueFlags[a] && i+1 < len(args) {
+				i++
+			}
+			continue
+		}
+		pos = append(pos, a)
+	}
+	if len(pos) < 2 {
+		return nil
+	}
+	switch pos[0] {
+	case "uninstall", "delete", "del", "un":
+		target := pos[1]
+		if ns != "" && !strings.Contains(target, "/") {
+			target = ns + "/" + target
+		}
+		return []DetectedAction{{Action: "delete", Target: target, HostHint: hostHint, SourceCmd: seg}}
+	}
 	return nil
 }
 
@@ -645,6 +807,8 @@ func detectKubectl(args []string, seg, hostHint string) []DetectedAction {
 			"daemonset", "daemonsets", "ds",
 			"pvc", "persistentvolumeclaim", "persistentvolumeclaims",
 			"pv", "persistentvolume", "persistentvolumes",
+			"ing", "ingress", "ingresses",
+			"httproute", "httproutes",
 			"cluster", "clusters", "clusters.postgresql.cnpg.io":
 			target := name
 			if ns != "" && !strings.Contains(name, "/") {
@@ -715,6 +879,15 @@ func ResolveEntity(g *graph.MergedGraph, det DetectedAction) *model.Entity {
 	// 1. Exact ID match.
 	if ent, ok := g.Entities[target]; ok {
 		return ent
+	}
+
+	// 1b. Exact terraform_address attribute match (e.g., terraform destroy -target=aws_db_instance.main).
+	for _, ent := range g.SortedEntities() {
+		if ent.Attributes != nil {
+			if addr, ok := ent.Attributes["terraform_address"].(string); ok && strings.EqualFold(addr, target) {
+				return ent
+			}
+		}
 	}
 
 	// 2. Exact IP/address match.

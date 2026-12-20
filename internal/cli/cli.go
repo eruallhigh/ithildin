@@ -68,8 +68,37 @@ func Run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		fs.SetOutput(stderr)
 		name := fs.String("name", "", "project name")
 		fromObserved := fs.Bool("from-observed", false, "also generate .ithildin/intent/discovered.yaml from existing observed.json")
+		auto := fs.Bool("auto", false, "auto-detect collectors (Terraform state, Compose, K8s, code), run discover, and adopt into intent")
 		if err := fs.Parse(hoistFlags(fs, cmdArgs)); err != nil {
 			return 1
+		}
+		if *auto {
+			notes, err := loader.InitProjectAuto(dir, *name)
+			if err != nil {
+				fmt.Fprintf(stderr, "error: %v\n", err)
+				return 1
+			}
+			fmt.Fprintf(stdout, "Initialized .ithildin/ in %s (auto-detected: %s)\n", dir, strings.Join(notes, "; "))
+			proj, err := loader.LoadProject(dir, false)
+			if err != nil {
+				fmt.Fprintf(stderr, "error: %v\n", err)
+				return 1
+			}
+			state, errs := collector.RunAllWithOptions(context.Background(), proj.Config, proj.RootDir, "", collector.RunOptions{AllowLocalPlugins: false})
+			for _, e := range errs {
+				fmt.Fprintf(stderr, "warning: %v\n", e)
+			}
+			if err := loader.SaveObserved(proj.MetaDir, state); err != nil {
+				fmt.Fprintf(stderr, "error: %v\n", err)
+				return 1
+			}
+			res, err := loader.AdoptObserved(proj.MetaDir, proj.Intent, state, &proj.Config.Drift, "", false)
+			if err != nil {
+				fmt.Fprintf(stderr, "error: %v\n", err)
+				return 1
+			}
+			fmt.Fprintf(stdout, "Discovered & adopted %d entities, %d edges -> %s\n", res.AddedEntities, res.AddedEdges, res.OutputPath)
+			return 0
 		}
 		if err := loader.InitProjectWithOptions(dir, *name, *fromObserved); err != nil {
 			fmt.Fprintf(stderr, "error: %v\n", err)
@@ -821,7 +850,7 @@ Usage:
   ithildin [--dir <path>] <command> [args]
 
 Commands:
-  init [--name <name>] [--from-observed]  Scaffold .ithildin/ in a repository
+  init [--name <name>] [--auto] [--from-observed]  Scaffold .ithildin/ (--auto detects, discovers & adopts)
   adopt [-o file] [--force]            Generate starter intent YAML from observed.json
   validate                             Validate intent YAML & secret hygiene
   discover [--collector <name>] [--no-local-plugins]  Run collectors -> .ithildin/state/observed.json
