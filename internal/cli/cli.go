@@ -17,6 +17,7 @@ import (
 	"github.com/eruallhigh/ithildin/internal/loader"
 	"github.com/eruallhigh/ithildin/internal/mcp"
 	"github.com/eruallhigh/ithildin/internal/model"
+	"github.com/eruallhigh/ithildin/internal/planimpact"
 )
 
 // Version is set at build time via -ldflags.
@@ -587,6 +588,89 @@ func Run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		}
 		return 0
 
+	case "plan-impact":
+		fs := flag.NewFlagSet("plan-impact", flag.ContinueOnError)
+		fs.SetOutput(stderr)
+		format := fs.String("format", "text", "output format: text, markdown, json")
+		asJSON := fs.Bool("json", false, "output JSON (shorthand for --format json)")
+		failOn := fs.String("fail-on", "block", "exit 3 when decision reaches: none, warn, block")
+		strict := fs.Bool("strict", false, "fail on WARN as well as BLOCK (shorthand for --fail-on warn)")
+		outPath := fs.String("o", "", "optional output file path (default stdout)")
+		if err := fs.Parse(hoistFlags(fs, cmdArgs)); err != nil {
+			return 1
+		}
+		if fs.NArg() < 1 {
+			fmt.Fprintf(stderr, "usage: ithildin plan-impact <tfplan.json|-> [--format text|markdown|json] [--fail-on none|warn|block] [-o file]\n")
+			return 1
+		}
+		planPath := fs.Arg(0)
+		var rawPlan []byte
+		var readErr error
+		if planPath == "-" {
+			rawPlan, readErr = io.ReadAll(stdin)
+		} else {
+			rawPlan, readErr = os.ReadFile(planPath)
+		}
+		if readErr != nil {
+			fmt.Fprintf(stderr, "error: read plan %s: %v\n", planPath, readErr)
+			return 1
+		}
+
+		var baseGraph *graph.MergedGraph
+		_, g, loadErr := loadAndReconcile(dir, !explicitDir)
+		if loadErr == nil {
+			baseGraph = g
+		} else if !strings.Contains(loadErr.Error(), "no "+loader.DirName+" directory found") {
+			fmt.Fprintf(stderr, "error: %v\n", loadErr)
+			return 1
+		}
+
+		rep, err := planimpact.AnalyzeTerraformPlan(baseGraph, rawPlan)
+		if err != nil {
+			fmt.Fprintf(stderr, "error: %v\n", err)
+			return 1
+		}
+
+		effectiveFormat := strings.ToLower(strings.TrimSpace(*format))
+		if *asJSON {
+			effectiveFormat = "json"
+		}
+		var rendered string
+		switch effectiveFormat {
+		case "text", "":
+			rendered = planimpact.FormatText(rep)
+		case "markdown", "md":
+			rendered = planimpact.FormatMarkdown(rep)
+		case "json":
+			raw, err := json.MarshalIndent(rep, "", "  ")
+			if err != nil {
+				fmt.Fprintf(stderr, "error: %v\n", err)
+				return 1
+			}
+			rendered = string(raw) + "\n"
+		default:
+			fmt.Fprintf(stderr, "error: unsupported format %q (expected text, markdown, or json)\n", effectiveFormat)
+			return 1
+		}
+
+		if *outPath != "" && *outPath != "-" {
+			if err := os.WriteFile(*outPath, []byte(rendered), 0o644); err != nil {
+				fmt.Fprintf(stderr, "error: write %s: %v\n", *outPath, err)
+				return 1
+			}
+		} else {
+			_, _ = io.WriteString(stdout, rendered)
+		}
+
+		effectiveFailOn := *failOn
+		if *strict {
+			effectiveFailOn = "warn"
+		}
+		if planimpact.ShouldFail(rep, effectiveFailOn) {
+			return 3
+		}
+		return 0
+
 	case "hook":
 		if len(cmdArgs) == 0 || cmdArgs[0] != "pre-tool-use" {
 			fmt.Fprintf(stderr, "usage: ithildin hook pre-tool-use [--strict] [--command CMD]\n")
@@ -749,6 +833,8 @@ Commands:
   spofs [--all] [--json]               Rank single points of failure (--all includes HA/leaf routes)
   drift [--json]                       Show declared vs observed drift (exit 2 on drift)
   preflight <action> <entity-id>       Evaluate guardrails before a change (exit 3 on block)
+  plan-impact <tfplan.json|-> [--format text|markdown|json] [--fail-on none|warn|block] [-o file]
+                                       Analyze blast radius of a Terraform/OpenTofu JSON plan (exit 3 on fail)
   hook pre-tool-use [--strict] [--command CMD]  Enforce guardrails on agent shell calls (exit 2 on block)
   export <likec4|mermaid|markdown|html|agent-guide|json> [-o file]
   publish [--no-hooks]                 Run configured publishers in .ithildin/config.yaml

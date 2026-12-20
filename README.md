@@ -111,6 +111,7 @@ Point any MCP-compatible client (Antigravity, Claude Code, Cursor, Codex) at `it
 | `ithildin_spofs` | Ranked automated single-point-of-failure analysis |
 | `ithildin_drift` | Declared-vs-observed drift report |
 | `ithildin_preflight` | Evaluate executable guardrails before modifying an entity |
+| `ithildin_plan_impact` | Analyze cross-layer blast radius & guardrails for a Terraform/OpenTofu JSON plan |
 
 ---
 
@@ -121,12 +122,31 @@ Point any MCP-compatible client (Antigravity, Claude Code, Cursor, Codex) at `it
 - `ithildin discover [--collector <name>]` — incremental single-collector updates preserve all other cached collector fragments in `.ithildin/state/observed.json`.
 - `ithildin spofs [--all] [--json]` — filters out HA-absorbed replication peers, surviving quorum-cluster members, and 1:1 leaf route tautologies by default so shared infrastructure bottlenecks stand out. Pass `--all` (or MCP `include_all: true`) for the exhaustive raw list.
 - `ithildin preflight <action> <entity-id>` — supports canonical action aliases (`maintenance`/`maint` → `reboot`/`shutdown`/`drain`/`modify`, `restart`/`poweroff`/`halt`, `evacuate`/`cordon`, `destroy`/`rm`/`decommission`, `edit`/`update`/`upgrade`/`patch`), propagates guardrails across `OUTAGE` blast radius, and never silences `warn` or `block` guardrails to `PASS` on `OUTAGE`/`CRITICAL` impact.
+- `ithildin plan-impact <tfplan.json|-> [--format text|markdown|json] [--fail-on none|warn|block] [-o file]` — evaluates every `update`, `replace`, and `delete` in a `terraform show -json tfplan` / `tofu show -json tfplan` payload. Works **zero-YAML** (synthesizing topology from `prior_state`) or cross-layer against `.ithildin/` intent, guardrails, and runbooks. Exits `3` when the decision violates `--fail-on`.
 - `ithildin adopt [-o file] [--force]` (or `ithildin init --from-observed`) — generates starter `.ithildin/intent/discovered.yaml` from `.ithildin/state/observed.json` so existing clusters don't need to be hand-transcribed from scratch.
 - `ithildin summary [--json]` — reports `observed_at`, age, and staleness against `drift.max_observed_age` (default `24h`, supports `12h`, `7d`, etc.). Pair with the `fresh_observation` guardrail check (`max_age: 6h`) to prevent agents from acting on stale snapshots.
 - **Replication failover mode:** `replicates_to` edges default to automatic HA failover; set `attributes: { failover: manual }` (or `async` / `backup` / `cold`, or `auto_failover: false`) on backup replicas so they don't mask hard dependency outages.
 - **Untrusted-repository safety:** `ithildin discover --no-local-plugins` (or `ITHILDIN_NO_LOCAL_PLUGINS=1`) refuses to execute binaries inside `.ithildin/plugins/`, and `ithildin publish --no-hooks` (or `ITHILDIN_NO_HOOKS=1`) skips `publishers[].post_hook`. SSH targets starting with `-` are rejected and `--` is passed before the host.
 - **Example external collector plugin:** See [`examples/plugins/ithildin-collector-terraform-state`](examples/plugins/ithildin-collector-terraform-state) for a minimal external Python collector template (for production Terraform/OpenTofu discovery, prefer the built-in `terraform` / `opentofu` collector). Cross-platform release builds are configured via [`.goreleaser.yaml`](.goreleaser.yaml).
 - `ithildin mcp` — hot-reloads `.ithildin/intent/` and `observed.json` on every tool/resource call (no restart needed after editing intent or running `discover`).
+
+---
+
+## GitHub Action — PR Blast-Radius Comments
+
+Drop the reusable composite action ([`action.yml`](action.yml)) into any Terraform or OpenTofu PR workflow to post/update a sticky PR comment (and Step Summary) with cross-layer outages, quorum effects, guardrails, and runbooks — even in repos without `.ithildin/`:
+
+```yaml
+- name: Analyze Blast Radius & Comment on PR
+  uses: eruallhigh/ithildin@v0.5.0
+  with:
+    plan-file: infra/tfplan.json   # output of `terraform show -json tfplan`
+    dir: .                         # optional; standalone plan-only mode if no .ithildin/
+    fail-on: block                 # none | warn | block
+    comment-on-pr: "true"
+```
+
+See [`examples/github-actions/terraform-plan-impact.yml`](examples/github-actions/terraform-plan-impact.yml) for a complete workflow.
 
 ---
 

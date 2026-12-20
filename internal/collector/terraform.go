@@ -182,8 +182,44 @@ func (c *TerraformCollector) Collect(ctx context.Context, target map[string]any)
 		}
 	}
 
+	return ParseTerraformStateBytes(c.name, rawStates)
+}
+
+// TerraformEntityID computes the canonical ithildin entity ID for a mapped Terraform resource.
+func TerraformEntityID(rtype, rname string, idxKey any, multi bool) (string, bool) {
+	spec, ok := tfResourceMap[rtype]
+	if !ok {
+		return "", false
+	}
+	instName := rname
+	if multi && idxKey != nil {
+		instName = fmt.Sprintf("%s-%v", rname, idxKey)
+	}
+	return fmt.Sprintf("%s:tf:%s/%s", spec.kind, sanitizeID(rtype), sanitizeID(instName)), true
+}
+
+func formatTFAddress(rkey string, idxKey any, hasIndex bool) string {
+	if !hasIndex || idxKey == nil {
+		return rkey
+	}
+	switch v := idxKey.(type) {
+	case string:
+		return fmt.Sprintf("%s[%q]", rkey, v)
+	case float64:
+		if v == float64(int64(v)) {
+			return fmt.Sprintf("%s[%d]", rkey, int64(v))
+		}
+		return fmt.Sprintf("%s[%v]", rkey, v)
+	default:
+		return fmt.Sprintf("%s[%v]", rkey, v)
+	}
+}
+
+// ParseTerraformStateBytes parses one or more Terraform v4 state JSON or `terraform show -json`
+// payloads into a validated GraphFragment with strictly whitelisted non-secret attributes.
+func ParseTerraformStateBytes(collectorName string, rawStates [][]byte) (*model.GraphFragment, error) {
 	frag := &model.GraphFragment{
-		Collector:   c.name,
+		Collector:   collectorName,
 		CollectedAt: time.Now().UTC().Format(time.RFC3339),
 	}
 
@@ -196,13 +232,13 @@ func (c *TerraformCollector) Collect(ctx context.Context, target map[string]any)
 	var pendingDNSRoutes [][2]string
 	entitySeen := make(map[string]bool)
 
-	processInstance := func(rkey, module, rtype, rname string, idxKey any, multi bool, attrs map[string]any, deps []string) {
+	processInstance := func(rkey, fullAddr, module, rtype, rname string, idxKey any, multi bool, attrs map[string]any, deps []string) {
 		spec, ok := tfResourceMap[rtype]
 		if !ok {
 			return
 		}
 		instName := rname
-		if multi {
+		if multi && idxKey != nil {
 			instName = fmt.Sprintf("%s-%v", rname, idxKey)
 		}
 		entID := fmt.Sprintf("%s:tf:%s/%s", spec.kind, sanitizeID(rtype), sanitizeID(instName))
@@ -220,7 +256,10 @@ func (c *TerraformCollector) Collect(ctx context.Context, target map[string]any)
 			}
 		}
 
-		entAttrs := map[string]any{"terraform_type": rtype}
+		entAttrs := map[string]any{
+			"terraform_type":    rtype,
+			"terraform_address": fullAddr,
+		}
 		if module != "" {
 			entAttrs["module"] = module
 		}
@@ -306,7 +345,11 @@ func (c *TerraformCollector) Collect(ctx context.Context, target map[string]any)
 			if m.Address != "" {
 				rkey = m.Address + "." + rkey
 			}
-			processInstance(rkey, m.Address, r.Type, r.Name, r.Index, r.Index != nil, r.Values, r.DependsOn)
+			fullAddr := r.Address
+			if fullAddr == "" {
+				fullAddr = formatTFAddress(rkey, r.Index, r.Index != nil)
+			}
+			processInstance(rkey, fullAddr, m.Address, r.Type, r.Name, r.Index, r.Index != nil, r.Values, r.DependsOn)
 		}
 		for i := range m.ChildModules {
 			walkShowMod(&m.ChildModules[i])
@@ -332,10 +375,12 @@ func (c *TerraformCollector) Collect(ctx context.Context, target map[string]any)
 			multi := len(res.Instances) > 1
 			for i, inst := range res.Instances {
 				idxKey := inst.IndexKey
+				hasIdx := idxKey != nil
 				if idxKey == nil {
 					idxKey = i
 				}
-				processInstance(rkey, res.Module, res.Type, res.Name, idxKey, multi, inst.Attributes, inst.Dependencies)
+				fullAddr := formatTFAddress(rkey, idxKey, hasIdx)
+				processInstance(rkey, fullAddr, res.Module, res.Type, res.Name, idxKey, multi, inst.Attributes, inst.Dependencies)
 			}
 		}
 	}

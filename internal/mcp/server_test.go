@@ -49,6 +49,7 @@ func TestMCPServer_ParityAndAllTools(t *testing.T) {
 		`{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"ithildin_preflight","arguments":{"id":"host:a","action":"reboot"}}}`,
 		`{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"unknown_tool","arguments":{}}}`,
 		`{"jsonrpc":"2.0","id":12,"method":"resources/read","params":{"uri":"ithildin://summary"}}`,
+		`{"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"ithildin_plan_impact","arguments":{"plan_json":"{\"format_version\":\"1.2\",\"resource_changes\":[]}"}}}`,
 	}
 
 	var out bytes.Buffer
@@ -57,8 +58,8 @@ func TestMCPServer_ParityAndAllTools(t *testing.T) {
 	}
 
 	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
-	if len(lines) != 12 {
-		t.Fatalf("expected 12 responses (notification skipped), got %d:\n%s", len(lines), out.String())
+	if len(lines) != 13 {
+		t.Fatalf("expected 13 responses (notification skipped), got %d:\n%s", len(lines), out.String())
 	}
 
 	// Verify tool parity in tools/list response (index 1).

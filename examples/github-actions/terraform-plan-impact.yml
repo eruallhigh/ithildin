@@ -1,0 +1,36 @@
+name: Terraform Plan Blast Radius
+
+on:
+  pull_request:
+    paths:
+      - "infra/**"
+      - ".ithildin/**"
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  plan-impact:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_wrapper: false
+
+      - name: Terraform Init & Plan
+        working-directory: infra
+        run: |
+          terraform init -input=false
+          terraform plan -input=false -out=tfplan
+          terraform show -json tfplan > tfplan.json
+
+      - name: Analyze Blast Radius & Comment on PR
+        uses: eruallhigh/ithildin@v0.5.0
+        with:
+          plan-file: infra/tfplan.json
+          dir: .
+          fail-on: block
+          comment-on-pr: "true"

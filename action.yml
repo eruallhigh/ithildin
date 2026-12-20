@@ -1,0 +1,131 @@
+name: "ithildin Plan Impact"
+description: "Analyze Terraform/OpenTofu plan blast radius, guardrails, and runbooks, and post a sticky PR comment."
+branding:
+  icon: "shield"
+  color: "blue"
+
+inputs:
+  plan-file:
+    description: "Path to the Terraform/OpenTofu JSON plan file (`terraform show -json tfplan`)."
+    required: true
+  dir:
+    description: "Directory containing .ithildin/ (optional; runs in standalone plan-only mode if omitted or absent)."
+    required: false
+    default: "."
+  fail-on:
+    description: "Fail the workflow step when decision reaches: none, warn, or block."
+    required: false
+    default: "block"
+  comment-on-pr:
+    description: "Post or update a sticky PR comment with the Markdown blast-radius report."
+    required: false
+    default: "true"
+  github-token:
+    description: "GitHub token with pull-requests: write permission for posting PR comments."
+    required: false
+    default: "${{ github.token }}"
+
+outputs:
+  decision:
+    description: "Overall preflight decision: PASS, WARN, or BLOCK."
+    value: ${{ steps.analyze.outputs.decision }}
+  severity:
+    description: "Overall blast-radius severity: SAFE, DEGRADED, OUTAGE, or CRITICAL."
+    value: ${{ steps.analyze.outputs.severity }}
+  markdown-file:
+    description: "Path to the generated Markdown report."
+    value: ${{ steps.analyze.outputs.markdown_file }}
+  json-file:
+    description: "Path to the generated JSON report."
+    value: ${{ steps.analyze.outputs.json_file }}
+
+runs:
+  using: "composite"
+  steps:
+    - name: Set up Go
+      uses: actions/setup-go@v7
+      with:
+        go-version: "1.23"
+        cache: false
+
+    - name: Build ithildin
+      shell: bash
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+      run: |
+        set -euo pipefail
+        (cd "$ACTION_PATH" && go build -o "$RUNNER_TEMP/ithildin" ./cmd/ithildin)
+
+    - name: Run ithildin plan-impact
+      id: analyze
+      shell: bash
+      env:
+        INPUT_DIR: ${{ inputs.dir }}
+        INPUT_PLAN_FILE: ${{ inputs.plan-file }}
+      run: |
+        set -euo pipefail
+        JSON_OUT="$RUNNER_TEMP/ithildin-plan-impact.json"
+        MD_OUT="$RUNNER_TEMP/ithildin-plan-impact.md"
+
+        "$RUNNER_TEMP/ithildin" --dir "$INPUT_DIR" plan-impact "$INPUT_PLAN_FILE" --format json --fail-on none -o "$JSON_OUT"
+        "$RUNNER_TEMP/ithildin" --dir "$INPUT_DIR" plan-impact "$INPUT_PLAN_FILE" --format markdown --fail-on none -o "$MD_OUT"
+
+        DECISION="$(jq -r '.decision // "PASS"' "$JSON_OUT")"
+        SEVERITY="$(jq -r '.overall_severity // "SAFE"' "$JSON_OUT")"
+
+        echo "decision=$DECISION" >> "$GITHUB_OUTPUT"
+        echo "severity=$SEVERITY" >> "$GITHUB_OUTPUT"
+        echo "markdown_file=$MD_OUT" >> "$GITHUB_OUTPUT"
+        echo "json_file=$JSON_OUT" >> "$GITHUB_OUTPUT"
+
+        cat "$MD_OUT" >> "$GITHUB_STEP_SUMMARY"
+
+    - name: Post or update sticky PR comment
+      if: inputs.comment-on-pr == 'true' && (github.event_name == 'pull_request' || github.event_name == 'pull_request_target')
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.github-token }}
+        REPO: ${{ github.repository }}
+        PR_NUMBER: ${{ github.event.pull_request.number }}
+        MD_OUT: ${{ steps.analyze.outputs.markdown_file }}
+      run: |
+        set -euo pipefail
+        EXISTING_ID="$(gh api --paginate "repos/${REPO}/issues/${PR_NUMBER}/comments" \
+          --jq '.[] | select(.body | contains("<!-- ithildin-plan-impact -->")) | .id' | head -n 1 || true)"
+
+        if [ -n "$EXISTING_ID" ]; then
+          gh api --method PATCH "repos/${REPO}/issues/comments/${EXISTING_ID}" \
+            -F "body=@${MD_OUT}" >/dev/null
+        else
+          gh api --method POST "repos/${REPO}/issues/${PR_NUMBER}/comments" \
+            -F "body=@${MD_OUT}" >/dev/null
+        fi
+
+    - name: Enforce fail-on policy
+      shell: bash
+      env:
+        DECISION: ${{ steps.analyze.outputs.decision }}
+        FAIL_ON: ${{ inputs.fail-on }}
+      run: |
+        set -euo pipefail
+        case "${FAIL_ON,,}" in
+          none|"")
+            exit 0
+            ;;
+          warn)
+            if [ "$DECISION" = "WARN" ] || [ "$DECISION" = "BLOCK" ]; then
+              echo "::error::ithildin plan-impact decision is $DECISION (fail-on: warn)"
+              exit 1
+            fi
+            ;;
+          block)
+            if [ "$DECISION" = "BLOCK" ]; then
+              echo "::error::ithildin plan-impact decision is BLOCK (fail-on: block)"
+              exit 1
+            fi
+            ;;
+          *)
+            echo "::error::Invalid fail-on value: $FAIL_ON (expected none, warn, or block)"
+            exit 1
+            ;;
+        esac

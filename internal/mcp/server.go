@@ -5,8 +5,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"os"
 
 	"github.com/eruallhigh/ithildin/internal/graph"
+	"github.com/eruallhigh/ithildin/internal/planimpact"
 )
 
 const ProtocolVersion = "2024-11-05"
@@ -21,6 +23,7 @@ var ToolNames = []string{
 	"ithildin_spofs",
 	"ithildin_drift",
 	"ithildin_preflight",
+	"ithildin_plan_impact",
 }
 
 // Server serves JSON-RPC 2.0 MCP requests over line-delimited stdio.
@@ -346,6 +349,28 @@ func (s *Server) callTool(name string, args map[string]any) map[string]any {
 		}
 		return okJSON(rep)
 
+	case "ithildin_plan_impact":
+		planPath := strArg("plan_path")
+		planJSON := strArg("plan_json")
+		if planPath == "" && planJSON == "" {
+			return errText("either 'plan_path' or 'plan_json' argument is required")
+		}
+		var raw []byte
+		if planJSON != "" {
+			raw = []byte(planJSON)
+		} else {
+			var err error
+			raw, err = os.ReadFile(planPath)
+			if err != nil {
+				return errText("failed to read plan_path: " + err.Error())
+			}
+		}
+		rep, err := planimpact.AnalyzeTerraformPlan(g, raw)
+		if err != nil {
+			return errText(err.Error())
+		}
+		return okJSON(rep)
+
 	default:
 		return errText(fmt.Sprintf("unknown tool %q", name))
 	}
@@ -434,6 +459,17 @@ func toolDefinitions() []toolDef {
 				"properties": map[string]any{
 					"id":     map[string]any{"type": "string"},
 					"action": map[string]any{"type": "string"},
+				},
+			},
+		},
+		{
+			Name:        "ithildin_plan_impact",
+			Description: "Analyze the cross-layer blast radius and guardrails for every destructive or modifying change in a Terraform/OpenTofu JSON plan (`terraform show -json tfplan`).",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"plan_path": map[string]any{"type": "string", "description": "Path to a Terraform/OpenTofu JSON plan file"},
+					"plan_json": map[string]any{"type": "string", "description": "Inline Terraform/OpenTofu JSON plan string"},
 				},
 			},
 		},

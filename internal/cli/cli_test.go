@@ -251,3 +251,44 @@ func TestDiscoverNoLocalPluginsPublishNoHooksAndAdoptCLI(t *testing.T) {
 		t.Fatalf("expected hook payload cwd to resolve synthetic repo and block (exit 2), got code=%d out=%q err=%q", code, out.String(), errBuf.String())
 	}
 }
+
+func TestCLI_PlanImpact(t *testing.T) {
+	emptyDir := t.TempDir() // No .ithildin/ -> standalone plan-only mode
+	plan := `{
+  "format_version": "1.2",
+  "prior_state": {
+    "values": {
+      "root_module": {
+        "resources": [
+          {"address": "aws_db_instance.main", "mode": "managed", "type": "aws_db_instance", "name": "main", "values": {"id": "db-1", "identifier": "prod-db"}},
+          {"address": "aws_ecs_service.api", "mode": "managed", "type": "aws_ecs_service", "name": "api", "values": {"id": "svc-1", "name": "api"}, "depends_on": ["aws_db_instance.main"]}
+        ]
+      }
+    }
+  },
+  "resource_changes": [
+    {"address": "aws_db_instance.main", "mode": "managed", "type": "aws_db_instance", "name": "main", "change": {"actions": ["delete", "create"]}}
+  ]
+}`
+	planPath := filepath.Join(emptyDir, "tfplan.json")
+	if err := os.WriteFile(planPath, []byte(plan), 0o644); err != nil {
+		t.Fatalf("write plan: %v", err)
+	}
+
+	var out, errBuf bytes.Buffer
+	if code := Run([]string{"--dir", emptyDir, "plan-impact", planPath, "--format", "markdown", "--strict"}, strings.NewReader(""), &out, &errBuf); code != 3 {
+		t.Fatalf("expected exit 3 on WARN plan with --strict, got code=%d out=%q err=%q", code, out.String(), errBuf.String())
+	}
+	if !strings.Contains(out.String(), "<!-- ithildin-plan-impact -->") || !strings.Contains(out.String(), "⚠️ WARN") {
+		t.Fatalf("unexpected markdown output: %s", out.String())
+	}
+
+	out.Reset()
+	errBuf.Reset()
+	if code := Run([]string{"--dir", emptyDir, "plan-impact", "-", "--format", "json", "--fail-on", "none"}, strings.NewReader(plan), &out, &errBuf); code != 0 {
+		t.Fatalf("expected exit 0 with --fail-on none on stdin plan, got code=%d out=%q err=%q", code, out.String(), errBuf.String())
+	}
+	if !strings.Contains(out.String(), `"decision": "WARN"`) {
+		t.Fatalf("expected JSON decision WARN, got %s", out.String())
+	}
+}
