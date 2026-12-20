@@ -18,34 +18,56 @@ type Input struct {
 	ToolInput json.RawMessage `json:"tool_input"`
 	Command   string          `json:"command"`
 	Cmd       string          `json:"cmd"`
+	Cwd       string          `json:"cwd"`
+	CwdCap    string          `json:"Cwd"`
 }
 
 // ParseInput decodes a JSON PreToolUse payload and extracts (toolName, command).
 func ParseInput(raw []byte) (string, string, error) {
+	tool, cmd, _, err := ParseInputFull(raw)
+	return tool, cmd, err
+}
+
+// ParseInputFull decodes a JSON PreToolUse payload and extracts (toolName, command, cwd).
+func ParseInputFull(raw []byte) (string, string, string, error) {
 	trimmed := strings.TrimSpace(string(raw))
 	if trimmed == "" {
-		return "", "", nil
+		return "", "", "", nil
 	}
 	var in Input
 	if err := json.Unmarshal([]byte(trimmed), &in); err != nil {
-		return "", "", fmt.Errorf("parse hook stdin JSON: %w", err)
+		return "", "", "", fmt.Errorf("parse hook stdin JSON: %w", err)
 	}
 	cmd := strings.TrimSpace(in.Command)
 	if cmd == "" {
 		cmd = strings.TrimSpace(in.Cmd)
 	}
-	if cmd == "" && len(in.ToolInput) > 0 {
+	cwd := strings.TrimSpace(in.Cwd)
+	if cwd == "" {
+		cwd = strings.TrimSpace(in.CwdCap)
+	}
+	if len(in.ToolInput) > 0 {
 		var ti map[string]any
 		if err := json.Unmarshal(in.ToolInput, &ti); err == nil {
-			for _, k := range []string{"command", "CommandLine", "cmd"} {
-				if v, ok := ti[k].(string); ok && strings.TrimSpace(v) != "" {
-					cmd = strings.TrimSpace(v)
-					break
+			if cmd == "" {
+				for _, k := range []string{"command", "CommandLine", "cmd"} {
+					if v, ok := ti[k].(string); ok && strings.TrimSpace(v) != "" {
+						cmd = strings.TrimSpace(v)
+						break
+					}
+				}
+			}
+			if cwd == "" {
+				for _, k := range []string{"cwd", "Cwd", "workdir"} {
+					if v, ok := ti[k].(string); ok && strings.TrimSpace(v) != "" {
+						cwd = strings.TrimSpace(v)
+						break
+					}
 				}
 			}
 		}
 	}
-	return in.ToolName, cmd, nil
+	return in.ToolName, cmd, cwd, nil
 }
 
 // IsShellTool reports whether a tool name represents a shell command execution tool.
@@ -172,10 +194,103 @@ func detectSegments(cmd, hostHint string, depth int) []DetectedAction {
 		return nil
 	}
 	var out []DetectedAction
-	for _, seg := range splitShellSegments(cmd) {
+	cleaned, heredocs := extractHeredocs(cmd)
+	for _, hd := range heredocs {
+		hdHost := hostHint
+		if hd.hostHint != "" {
+			hdHost = hd.hostHint
+		}
+		out = append(out, detectSegments(hd.body, hdHost, depth+1)...)
+	}
+	for _, seg := range splitShellSegments(cleaned) {
 		out = append(out, detectSegment(seg, hostHint, depth)...)
 	}
 	return out
+}
+
+type heredocBlock struct {
+	hostHint string
+	body     string
+}
+
+// extractHeredocs pulls out <<EOF ... EOF bodies (including ssh host <<EOF) so their inner commands are scanned.
+func extractHeredocs(cmd string) (string, []heredocBlock) {
+	if !strings.Contains(cmd, "<<") || !strings.Contains(cmd, "\n") {
+		return cmd, nil
+	}
+	lines := strings.Split(cmd, "\n")
+	var kept []string
+	var blocks []heredocBlock
+
+	for i := 0; i < len(lines); i++ {
+		line := lines[i]
+		delim := findHeredocDelim(line)
+		if delim == "" {
+			kept = append(kept, line)
+			continue
+		}
+		// Keep the command prefix before << on the header line.
+		if idx := strings.Index(line, "<<"); idx >= 0 {
+			prefix := strings.TrimSpace(line[:idx])
+			if prefix != "" {
+				kept = append(kept, prefix)
+			}
+			// If header is an ssh invocation, propagate the SSH target host into the heredoc body.
+			hdHost := ""
+			toks := stripLeadingEnvAndSudo(tokenizeShell(prefix))
+			if len(toks) > 0 && filepath.Base(toks[0]) == "ssh" {
+				if h, _ := parseSSH(toks[1:]); h != "" {
+					hdHost = h
+				}
+			}
+			var bodyLines []string
+			j := i + 1
+			for ; j < len(lines); j++ {
+				if strings.TrimSpace(lines[j]) == delim {
+					break
+				}
+				bodyLines = append(bodyLines, lines[j])
+			}
+			if len(bodyLines) > 0 {
+				blocks = append(blocks, heredocBlock{
+					hostHint: hdHost,
+					body:     strings.Join(bodyLines, "\n"),
+				})
+			}
+			i = j
+			continue
+		}
+		kept = append(kept, line)
+	}
+	return strings.Join(kept, "\n"), blocks
+}
+
+func findHeredocDelim(line string) string {
+	idx := strings.Index(line, "<<")
+	if idx < 0 {
+		return ""
+	}
+	rest := line[idx+2:]
+	if strings.HasPrefix(rest, "<") {
+		// Here-string <<<, not heredoc.
+		return ""
+	}
+	rest = strings.TrimPrefix(rest, "-")
+	rest = strings.TrimSpace(rest)
+	if rest == "" {
+		return ""
+	}
+	tok := strings.Fields(rest)[0]
+	tok = strings.Trim(tok, `"'`)
+	if tok == "" {
+		return ""
+	}
+	for _, r := range tok {
+		if !((r >= 'A' && r <= 'Z') || (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '_' || r == '-') {
+			return ""
+		}
+	}
+	return tok
 }
 
 var sshValueFlags = map[string]bool{
@@ -220,6 +335,50 @@ func detectSegment(seg, hostHint string, depth int) []DetectedAction {
 
 	args := tokens[1:]
 	switch bin {
+	case "nohup":
+		if len(args) > 0 {
+			return append(subActions, detectSegments(strings.Join(args, " "), hostHint, depth+1)...)
+		}
+		return subActions
+
+	case "eval":
+		if len(args) > 0 {
+			return append(subActions, detectSegments(strings.Join(args, " "), hostHint, depth+1)...)
+		}
+		return subActions
+
+	case "timeout":
+		rest := stripWrapperFlags(args, map[string]bool{"-k": true, "--kill-after": true, "-s": true, "--signal": true})
+		// First positional argument to timeout is the duration; the wrapped command follows.
+		if len(rest) >= 2 {
+			return append(subActions, detectSegments(strings.Join(rest[1:], " "), hostHint, depth+1)...)
+		}
+		return subActions
+
+	case "nice":
+		rest := stripWrapperFlags(args, map[string]bool{"-n": true, "--adjustment": true})
+		if len(rest) > 0 {
+			return append(subActions, detectSegments(strings.Join(rest, " "), hostHint, depth+1)...)
+		}
+		return subActions
+
+	case "env":
+		rest := stripWrapperFlags(args, map[string]bool{"-u": true, "--unset": true, "-C": true, "--chdir": true, "-S": true, "--split-string": true})
+		for len(rest) > 0 && isEnvAssign(rest[0]) {
+			rest = rest[1:]
+		}
+		if len(rest) > 0 {
+			return append(subActions, detectSegments(strings.Join(rest, " "), hostHint, depth+1)...)
+		}
+		return subActions
+
+	case "watch":
+		rest := stripWrapperFlags(args, map[string]bool{"-n": true, "--interval": true, "-d": true, "--differences": true})
+		if len(rest) > 0 {
+			return append(subActions, detectSegments(strings.Join(rest, " "), hostHint, depth+1)...)
+		}
+		return subActions
+
 	case "sh", "bash", "zsh", "dash":
 		for i := 0; i < len(args); i++ {
 			a := args[i]
@@ -238,6 +397,12 @@ func detectSegment(seg, hostHint string, depth int) []DetectedAction {
 	case "ssh":
 		host, remote := parseSSH(args)
 		if host == "" || len(remote) == 0 {
+			return subActions
+		}
+		if len(remote) > 0 && remote[0] == "--" {
+			remote = remote[1:]
+		}
+		if len(remote) == 0 {
 			return subActions
 		}
 		remoteCmd := strings.Join(remote, " ")
@@ -376,12 +541,45 @@ func detectSegment(seg, hostHint string, depth int) []DetectedAction {
 	return nil
 }
 
+var kubectlValueFlags = map[string]bool{
+	"--context": true, "--kubeconfig": true, "--cluster": true, "--user": true,
+	"--as": true, "--as-group": true, "--as-uid": true, "--server": true, "-s": true,
+	"--token": true, "--request-timeout": true, "--certificate-authority": true,
+	"--client-certificate": true, "--client-key": true, "--tls-server-name": true,
+	"--cache-dir": true, "--grace-period": true, "--timeout": true, "--selector": true,
+	"-l": true, "--pod-selector": true, "--skip-wait-for-delete-timeout": true,
+	"--chunk-size": true, "-o": true, "--output": true,
+}
+
+func stripWrapperFlags(args []string, valueFlags map[string]bool) []string {
+	i := 0
+	for i < len(args) {
+		a := args[i]
+		if a == "--" {
+			return args[i+1:]
+		}
+		if !strings.HasPrefix(a, "-") || a == "-" {
+			break
+		}
+		if !strings.Contains(a, "=") && valueFlags[a] && i+1 < len(args) {
+			i += 2
+			continue
+		}
+		i++
+	}
+	return args[i:]
+}
+
 func detectKubectl(args []string, seg, hostHint string) []DetectedAction {
 	ns := ""
 	var pos []string
 	replicasZero := false
 	for i := 0; i < len(args); i++ {
 		a := args[i]
+		if a == "--" {
+			pos = append(pos, args[i+1:]...)
+			break
+		}
 		if a == "-n" || a == "--namespace" {
 			if i+1 < len(args) {
 				ns = args[i+1]
@@ -405,6 +603,9 @@ func detectKubectl(args []string, seg, hostHint string) []DetectedAction {
 			continue
 		}
 		if strings.HasPrefix(a, "-") {
+			if !strings.Contains(a, "=") && kubectlValueFlags[a] && i+1 < len(args) {
+				i++
+			}
 			continue
 		}
 		pos = append(pos, a)
@@ -416,14 +617,26 @@ func detectKubectl(args []string, seg, hostHint string) []DetectedAction {
 	sub := pos[0]
 	switch sub {
 	case "drain", "cordon":
-		return []DetectedAction{{Action: "drain", Target: pos[1], HostHint: hostHint, SourceCmd: seg}}
+		target := pos[1]
+		if parts := strings.SplitN(target, "/", 2); len(parts) == 2 {
+			k := strings.ToLower(parts[0])
+			if k == "node" || k == "nodes" {
+				target = parts[1]
+			}
+		}
+		return []DetectedAction{{Action: "drain", Target: target, HostHint: hostHint, SourceCmd: seg}}
 
 	case "delete":
-		if len(pos) < 3 {
+		var resKind, name string
+		if len(pos) >= 3 && !strings.Contains(pos[1], "/") {
+			resKind = strings.ToLower(pos[1])
+			name = pos[2]
+		} else if parts := strings.SplitN(pos[1], "/", 2); len(parts) == 2 {
+			resKind = strings.ToLower(parts[0])
+			name = parts[1]
+		} else {
 			return nil
 		}
-		resKind := strings.ToLower(pos[1])
-		name := pos[2]
 		switch resKind {
 		case "node", "nodes":
 			return []DetectedAction{{Action: "delete", Target: name, HostHint: hostHint, SourceCmd: seg}}

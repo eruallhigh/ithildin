@@ -244,6 +244,12 @@ func SaveObserved(metaDir string, state *model.ObservedState) error {
 
 // InitProject scaffolds a starter .ithildin/ directory in targetDir without overwriting existing files.
 func InitProject(targetDir, projectName string) error {
+	return InitProjectWithOptions(targetDir, projectName, false)
+}
+
+// InitProjectWithOptions scaffolds .ithildin/ in targetDir; when skipStarterTopology is true,
+// sample placeholder entities (topology.yaml) are omitted (used by `init --from-observed`).
+func InitProjectWithOptions(targetDir, projectName string, skipStarterTopology bool) error {
 	abs, err := filepath.Abs(targetDir)
 	if err != nil {
 		return err
@@ -336,6 +342,10 @@ guardrails:
       - type: cluster_quorum_survives
       - type: no_active_drift
 `, model.SchemaVersion),
+	}
+
+	if skipStarterTopology {
+		delete(files, filepath.Join(metaDir, "intent", "topology.yaml"))
 	}
 
 	for path, content := range files {

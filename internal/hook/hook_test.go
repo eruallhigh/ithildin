@@ -15,11 +15,13 @@ func sampleHookGraph() *graph.MergedGraph {
 			{ID: "host:hv-1", Kind: model.KindHost, Name: "hv-1", Addresses: []string{"10.10.0.11"}},
 			{ID: "host:nas-1", Kind: model.KindHost, Name: "nas-1", Addresses: []string{"10.10.0.20"}},
 			{ID: "compute:k8s-1", Kind: model.KindCompute, Name: "k8s-1", Addresses: []string{"10.10.0.41"}, Tags: []string{"ups-backed"}},
+			{ID: "wl:critical-pinned", Kind: model.KindWorkload, Name: "crit-pinned", Criticality: model.CriticalityCritical, Tags: []string{"pinned"}},
 			{ID: "compute:media", Kind: model.KindCompute, Name: "media", Attributes: map[string]any{"vmid": 100, "hypervisor": "hv-1"}},
 			{ID: "storage:nas-1/nas-pool", Kind: model.KindStorage, Name: "nas-pool"},
 		},
 		Edges: []model.Edge{
 			{From: "host:hv-1", To: "compute:k8s-1", Kind: model.EdgeHosts},
+			{From: "wl:critical-pinned", To: "compute:k8s-1", Kind: model.EdgeRunsOn},
 			{From: "host:hv-1", To: "compute:media", Kind: model.EdgeHosts},
 			{From: "host:nas-1", To: "storage:nas-1/nas-pool", Kind: model.EdgeHosts},
 			{From: "compute:k8s-1", To: "cluster:k8s", Kind: model.EdgeMemberOf},
@@ -110,6 +112,14 @@ func TestEvaluateCommand(t *testing.T) {
 		{"command subst dollar paren blocked", "echo $(ssh root@10.10.0.20 reboot)", false, "BLOCK", true},
 		{"double-quoted command subst blocked", `echo "$(zpool destroy nas-pool)"`, false, "BLOCK", true},
 		{"backtick command subst blocked", "echo `kubectl drain k8s-1`", false, "BLOCK", true},
+		{"kubectl --context before verb blocked", "kubectl --context prod drain k8s-1", false, "BLOCK", true},
+		{"kubectl drain nodes/name blocked", "kubectl drain nodes/k8s-1", false, "BLOCK", true},
+		{"kubectl delete node/name blocked", "kubectl --kubeconfig /tmp/kc delete node/k8s-1", false, "BLOCK", true},
+		{"ssh host -- reboot blocked", "ssh 10.10.0.20 -- reboot", false, "BLOCK", true},
+		{"timeout wrapper blocked", "timeout 30 ssh root@10.10.0.20 reboot", false, "BLOCK", true},
+		{"nohup wrapper blocked", "nohup kubectl drain k8s-1 &", false, "BLOCK", true},
+		{"eval wrapper blocked", `eval "kubectl drain k8s-1"`, false, "BLOCK", true},
+		{"ssh heredoc blocked", "ssh root@10.10.0.20 <<EOF\nreboot\nEOF", false, "BLOCK", true},
 	}
 
 	for _, tc := range cases {

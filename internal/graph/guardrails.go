@@ -21,7 +21,8 @@ func (g *MergedGraph) EvaluatePreflight(targetID, action string) (*model.Preflig
 	}
 
 	decision := "PASS"
-	for _, ev := range impact.Guardrails {
+	guardrails := impact.Guardrails
+	for _, ev := range guardrails {
 		if ev.Outcome == "BLOCK" {
 			decision = "BLOCK"
 			break
@@ -31,11 +32,36 @@ func (g *MergedGraph) EvaluatePreflight(targetID, action string) (*model.Preflig
 		}
 	}
 
+	// Apply default high-impact policy when no explicit guardrail matched this (entity, action).
+	if len(guardrails) == 0 {
+		defOutcome := ""
+		if g.DefaultOnImpact != nil {
+			defOutcome = g.DefaultOnImpact[impact.OverallSeverity]
+		} else {
+			switch impact.OverallSeverity {
+			case model.ImpactCritical:
+				defOutcome = "BLOCK"
+			case model.ImpactOutage:
+				defOutcome = "WARN"
+			}
+		}
+		if defOutcome == "WARN" || defOutcome == "BLOCK" {
+			decision = defOutcome
+			guardrails = append(guardrails, model.GuardrailEvaluation{
+				GuardrailID: "default:unprotected-impact",
+				Name:        "Default high-impact policy",
+				Severity:    strings.ToLower(defOutcome),
+				Outcome:     defOutcome,
+				Message:     fmt.Sprintf("No explicit guardrail matched %q on %s, but predicted impact is %s. Add an explicit guardrail or configure policy.default_on_impact.", action, target.ID, impact.OverallSeverity),
+			})
+		}
+	}
+
 	return &model.PreflightReport{
 		TargetID:   target.ID,
 		Action:     action,
 		Decision:   decision,
-		Guardrails: impact.Guardrails,
+		Guardrails: guardrails,
 		Runbooks:   impact.Runbooks,
 		Impact:     impact.OverallSeverity,
 	}, nil

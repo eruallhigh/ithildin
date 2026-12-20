@@ -161,13 +161,22 @@ func TestFindSPOFsAndPreflight(t *testing.T) {
 		t.Fatalf("expected NAS host or share to rank #1 SPOF, got %s", spofs.Entries[0].EntityID)
 	}
 
-	// Preflight on compute:node-1 has CRITICAL impact (db:pg-1 + wl:solo) with passing checks -> WARN (not silent PASS).
-	pfWarn, err := g.EvaluatePreflight("compute:node-1", "drain")
+	// Preflight on compute:node-1 drain: quorum 2/3 survives, pg-2 failover peer is healthy,
+	// and stateless wl:solo reschedules -> impact DEGRADED, decision PASS.
+	pfDrain, err := g.EvaluatePreflight("compute:node-1", "drain")
 	if err != nil {
 		t.Fatalf("preflight failed: %v", err)
 	}
-	if pfWarn.Decision != "WARN" {
-		t.Fatalf("expected WARN for drain on compute:node-1 (CRITICAL impact), got %s (%+v)", pfWarn.Decision, pfWarn.Guardrails)
+	if pfDrain.Decision != "PASS" || pfDrain.Impact != model.ImpactDegraded {
+		t.Fatalf("expected PASS (impact DEGRADED) for drain on compute:node-1, got %s (impact %s, %+v)", pfDrain.Decision, pfDrain.Impact, pfDrain.Guardrails)
+	}
+	// Reboot on compute:node-1 does not reschedule wl:solo -> impact OUTAGE, decision WARN.
+	pfReboot, err := g.EvaluatePreflight("compute:node-1", "reboot")
+	if err != nil {
+		t.Fatalf("preflight reboot failed: %v", err)
+	}
+	if pfReboot.Decision != "WARN" || pfReboot.Impact != model.ImpactOutage {
+		t.Fatalf("expected WARN (impact OUTAGE) for reboot on compute:node-1, got %s (impact %s)", pfReboot.Decision, pfReboot.Impact)
 	}
 
 	// Preflight on host:nas-1 must BLOCK (no checks override block severity).
@@ -703,5 +712,56 @@ func TestMergeObservedUnionsAddressesAndFreshObservation(t *testing.T) {
 	pf, _ := g.EvaluatePreflight("host:h1", "reboot")
 	if pf.Decision != "WARN" || len(pf.Guardrails) != 1 || pf.Guardrails[0].Checks[0].Status != "WARN" {
 		t.Fatalf("expected fresh_observation WARN on stale snapshot, got %+v", pf)
+	}
+}
+
+func TestActionSemanticsDefaultPolicyAndServiceSeverity(t *testing.T) {
+	intent := &model.IntentDocument{
+		APIVersion: model.SchemaVersion,
+		Entities: []model.Entity{
+			{ID: "cluster:k8s", Kind: model.KindCluster, Name: "k8s", Quorum: &model.QuorumSpec{Required: 2, Total: 3}},
+			{ID: "compute:n1", Kind: model.KindCompute, Name: "n1"},
+			{ID: "compute:n2", Kind: model.KindCompute, Name: "n2"},
+			{ID: "compute:n3", Kind: model.KindCompute, Name: "n3"},
+			{ID: "db:pg-1", Kind: model.KindDatabase, Name: "pg-1", Criticality: model.CriticalityCritical},
+			{ID: "db:pg-2", Kind: model.KindDatabase, Name: "pg-2", Criticality: model.CriticalityCritical},
+			{ID: "wl:stateless", Kind: model.KindWorkload, Name: "stateless", Criticality: model.CriticalityCritical},
+			{ID: "wl:pinned", Kind: model.KindWorkload, Name: "pinned", Criticality: model.CriticalityCritical, Tags: []string{"pinned"}},
+		},
+		Edges: []model.Edge{
+			{From: "compute:n1", To: "cluster:k8s", Kind: model.EdgeMemberOf},
+			{From: "compute:n2", To: "cluster:k8s", Kind: model.EdgeMemberOf},
+			{From: "compute:n3", To: "cluster:k8s", Kind: model.EdgeMemberOf},
+			{From: "db:pg-1", To: "compute:n1", Kind: model.EdgeRunsOn},
+			{From: "db:pg-2", To: "compute:n2", Kind: model.EdgeRunsOn},
+			{From: "db:pg-1", To: "db:pg-2", Kind: model.EdgeReplicatesTo},
+			{From: "wl:stateless", To: "compute:n1", Kind: model.EdgeRunsOn},
+			{From: "wl:pinned", To: "compute:n3", Kind: model.EdgeRunsOn},
+		},
+	}
+	g := Reconcile(intent, nil)
+
+	// modify starts target as DEGRADED (not total OUTAGE).
+	rMod, _ := g.AnalyzeImpact("compute:n3", "modify")
+	if rMod.OverallSeverity != model.ImpactDegraded {
+		t.Fatalf("expected modify to produce DEGRADED, got %s", rMod.OverallSeverity)
+	}
+
+	// drain on n1: db:pg-1 fails over to pg-2 (service-level DEGRADED) and wl:stateless reschedules (DEGRADED) -> overall DEGRADED.
+	rDrainN1, _ := g.AnalyzeImpact("compute:n1", "drain")
+	if rDrainN1.OverallSeverity != model.ImpactDegraded {
+		t.Fatalf("expected drain on n1 (HA DB + reschedulable workload) to be DEGRADED, got %s (%+v)", rDrainN1.OverallSeverity, rDrainN1.Direct)
+	}
+
+	// drain on n3: wl:pinned cannot reschedule -> CRITICAL.
+	rDrainN3, _ := g.AnalyzeImpact("compute:n3", "drain")
+	if rDrainN3.OverallSeverity != model.ImpactCritical {
+		t.Fatalf("expected drain on n3 with pinned critical workload to be CRITICAL, got %s", rDrainN3.OverallSeverity)
+	}
+
+	// Unguarded delete on n3 (CRITICAL impact, 0 explicit guardrails) must BLOCK via default_on_impact policy.
+	pfDel, _ := g.EvaluatePreflight("compute:n3", "delete")
+	if pfDel.Decision != "BLOCK" || len(pfDel.Guardrails) != 1 || pfDel.Guardrails[0].GuardrailID != "default:unprotected-impact" {
+		t.Fatalf("expected default high-impact policy BLOCK for unguarded CRITICAL delete, got %+v", pfDel)
 	}
 }

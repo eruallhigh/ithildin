@@ -70,7 +70,7 @@ func Run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		if err := fs.Parse(hoistFlags(fs, cmdArgs)); err != nil {
 			return 1
 		}
-		if err := loader.InitProject(dir, *name); err != nil {
+		if err := loader.InitProjectWithOptions(dir, *name, *fromObserved); err != nil {
 			fmt.Fprintf(stderr, "error: %v\n", err)
 			return 1
 		}
@@ -93,7 +93,7 @@ func Run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	case "adopt":
 		fs := flag.NewFlagSet("adopt", flag.ContinueOnError)
 		fs.SetOutput(stderr)
-		outFile := fs.String("o", "", "output intent YAML path (default .ithildin/intent/discovered.yaml)")
+		outFile := fs.String("o", "", "output intent YAML path (default .ithildin/intent/discovered.yaml; use '-' or '/dev/stdout' to preview)")
 		force := fs.Bool("force", false, "overwrite output file if it already exists")
 		if err := fs.Parse(hoistFlags(fs, cmdArgs)); err != nil {
 			return 1
@@ -107,6 +107,10 @@ func Run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		if err != nil {
 			fmt.Fprintf(stderr, "error: %v\n", err)
 			return 1
+		}
+		if *outFile == "-" || *outFile == "/dev/stdout" {
+			_, _ = io.WriteString(stdout, res.Content)
+			return 0
 		}
 		fmt.Fprintf(stdout, "Adopted %d entities, %d edges -> %s\n", res.AddedEntities, res.AddedEdges, res.OutputPath)
 		return 0
@@ -186,10 +190,7 @@ func Run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 			totalEnt += len(f.Entities)
 		}
 		fmt.Fprintf(stdout, "Collected %d fragment(s), %d entities -> .ithildin/state/observed.json\n", len(state.Fragments), totalEnt)
-		if *colName != "" && len(errs) > 0 {
-			return 1
-		}
-		if len(errs) > 0 && len(state.Fragments) == 0 {
+		if len(errs) > 0 {
 			return 1
 		}
 		return 0
@@ -599,13 +600,15 @@ func Run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 			return 1
 		}
 		cmd := strings.TrimSpace(*cmdFlag)
+		hookDir := dir
+		hookWalkUp := !explicitDir
 		if cmd == "" {
 			raw, err := io.ReadAll(stdin)
 			if err != nil {
 				fmt.Fprintf(stderr, "error: read hook stdin: %v\n", err)
 				return 1
 			}
-			toolName, parsedCmd, err := hook.ParseInput(raw)
+			toolName, parsedCmd, payloadCwd, err := hook.ParseInputFull(raw)
 			if err != nil {
 				fmt.Fprintf(stderr, "error: %v\n", err)
 				return 1
@@ -614,8 +617,12 @@ func Run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 				return 0
 			}
 			cmd = parsedCmd
+			if !explicitDir && payloadCwd != "" {
+				hookDir = payloadCwd
+				hookWalkUp = true
+			}
 		}
-		_, g, err := loadAndReconcile(dir, !explicitDir)
+		_, g, err := loadAndReconcile(hookDir, hookWalkUp)
 		if err != nil {
 			// Safe to install globally: silently allow when the workspace does not use ithildin.
 			if strings.Contains(err.Error(), "no "+loader.DirName+" directory found") {
@@ -710,7 +717,7 @@ func loadAndReconcile(dir string, walkUp bool) (*loader.ProjectData, *graph.Merg
 	if errs := model.ValidateIntentWithObserved(proj.Intent, proj.Observed); len(errs) > 0 {
 		return nil, nil, fmt.Errorf("intent validation failed: %s", errs[0].Error())
 	}
-	return proj, graph.ReconcileWithConfig(proj.Intent, proj.Observed, &proj.Config.Drift), nil
+	return proj, graph.ReconcileWithOptions(proj.Intent, proj.Observed, &proj.Config.Drift, &proj.Config.Policy), nil
 }
 
 func writeJSON(w io.Writer, v any) int {

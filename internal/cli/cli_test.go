@@ -28,8 +28,8 @@ func TestCLISmokeAgainstSynthetic(t *testing.T) {
 	if code, out, _ := run("preflight", "reboot", "host:nas-1"); code != 3 || !strings.Contains(out, "BLOCK") {
 		t.Fatalf("expected preflight exit 3 BLOCK on host:nas-1, got code=%d out=%q", code, out)
 	}
-	if code, out, _ := run("preflight", "drain", "compute:k8s-1"); code != 0 || !strings.Contains(out, "WARN") {
-		t.Fatalf("expected preflight exit 0 WARN on compute:k8s-1 (CRITICAL impact), got code=%d out=%q", code, out)
+	if code, out, _ := run("preflight", "drain", "compute:k8s-1"); code != 0 || !strings.Contains(out, "PASS") || !strings.Contains(out, "DEGRADED") {
+		t.Fatalf("expected preflight exit 0 PASS (DEGRADED) on compute:k8s-1 drain, got code=%d out=%q", code, out)
 	}
 	if code, out, _ := run("spofs"); code != 0 || !strings.Contains(out, "host:nas-1") {
 		t.Fatalf("expected spofs to include host:nas-1, got code=%d out=%q", code, out)
@@ -220,5 +220,34 @@ func TestDiscoverNoLocalPluginsPublishNoHooksAndAdoptCLI(t *testing.T) {
 	errBuf.Reset()
 	if code = Run([]string{"--dir", dir, "adopt"}, strings.NewReader(""), &out, &errBuf); code != 0 || !strings.Contains(out.String(), "Adopted 1 entities") {
 		t.Fatalf("adopt failed: code=%d out=%q err=%q", code, out.String(), errBuf.String())
+	}
+
+	// adopt -o - and -o /dev/stdout preview YAML without refusing "already exists".
+	out.Reset()
+	errBuf.Reset()
+	if code = Run([]string{"--dir", dir, "adopt", "-o", "-"}, strings.NewReader(""), &out, &errBuf); code != 0 || !strings.Contains(out.String(), "apiVersion: ithildin/v1") {
+		t.Fatalf("adopt -o - failed: code=%d out=%q err=%q", code, out.String(), errBuf.String())
+	}
+
+	// init --from-observed must omit placeholder host:app-1 so drift is clean.
+	fromObsDir := t.TempDir()
+	_ = os.MkdirAll(filepath.Join(fromObsDir, ".ithildin", "state"), 0o755)
+	_ = os.WriteFile(filepath.Join(fromObsDir, ".ithildin", "state", "observed.json"), []byte(seed), 0o644)
+	out.Reset()
+	errBuf.Reset()
+	if code = Run([]string{"--dir", fromObsDir, "init", "--name", "obs-init", "--from-observed"}, strings.NewReader(""), &out, &errBuf); code != 0 {
+		t.Fatalf("init --from-observed failed: code=%d out=%q err=%q", code, out.String(), errBuf.String())
+	}
+	if _, err := os.Stat(filepath.Join(fromObsDir, ".ithildin", "intent", "topology.yaml")); err == nil {
+		t.Fatal("expected init --from-observed to omit placeholder topology.yaml")
+	}
+
+	// Hook honors payload cwd when --dir is not explicitly provided.
+	synAbs, _ := filepath.Abs("../../testdata/synthetic")
+	cwdPayload := `{"tool_name":"Bash","cwd":"` + synAbs + `","tool_input":{"command":"ssh root@10.10.0.20 reboot"}}`
+	out.Reset()
+	errBuf.Reset()
+	if code = Run([]string{"hook", "pre-tool-use"}, strings.NewReader(cwdPayload), &out, &errBuf); code != 2 || !strings.Contains(out.String(), `"decision":"block"`) {
+		t.Fatalf("expected hook payload cwd to resolve synthetic repo and block (exit 2), got code=%d out=%q err=%q", code, out.String(), errBuf.String())
 	}
 }

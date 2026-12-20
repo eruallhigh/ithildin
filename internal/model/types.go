@@ -274,11 +274,17 @@ func (p PublisherConfig) IsEnabled() bool {
 	return *p.Enabled
 }
 
+// PolicyConfig configures default preflight enforcement when no explicit guardrail matches.
+type PolicyConfig struct {
+	DefaultOnImpact map[string]string `yaml:"default_on_impact,omitempty" json:"default_on_impact,omitempty"`
+}
+
 // Config represents .ithildin/config.yaml.
 type Config struct {
 	APIVersion string            `yaml:"apiVersion" json:"apiVersion"`
 	Project    ProjectMeta       `yaml:"project" json:"project"`
 	Drift      DriftConfig       `yaml:"drift,omitempty" json:"drift,omitempty"`
+	Policy     PolicyConfig      `yaml:"policy,omitempty" json:"policy,omitempty"`
 	Collectors []CollectorConfig `yaml:"collectors,omitempty" json:"collectors,omitempty"`
 	Publishers []PublisherConfig `yaml:"publishers,omitempty" json:"publishers,omitempty"`
 	Exporters  map[string]any    `yaml:"exporters,omitempty" json:"exporters,omitempty"`

@@ -21,8 +21,17 @@ func (g *MergedGraph) AnalyzeImpact(targetID, action string) (*model.ImpactRepor
 		action = "failure"
 	}
 
-	failed := map[string]bool{targetID: true}
+	actLower := strings.ToLower(strings.TrimSpace(action))
+	isModify := actLower == "modify" || actLower == "edit" || actLower == "update" || actLower == "upgrade" || actLower == "patch"
+	isDrain := actLower == "drain" || actLower == "evacuate" || actLower == "cordon"
+
+	failed := make(map[string]bool)
 	degraded := make(map[string]bool)
+	if isModify {
+		degraded[targetID] = true
+	} else {
+		failed[targetID] = true
+	}
 	impactMap := make(map[string]model.ImpactItem)
 	quorumMap := make(map[string]model.QuorumEffect)
 	depthOf := map[string]int{targetID: 0}
@@ -181,7 +190,11 @@ func (g *MergedGraph) AnalyzeImpact(targetID, action string) (*model.ImpactRepor
 		unavailable := len(deadTargets) + len(preDownTargets)
 		if unavailable == len(runTargets) {
 			d := depthOf[deadTargets[0]] + 1
-			apply(wlID, model.ImpactOutage, fmt.Sprintf("all runtime target(s) down (%s)", deadTargets[0]), d)
+			if isDrain && g.canRescheduleOnDrain(wlID, deadTargets, failed) {
+				apply(wlID, model.ImpactDegraded, fmt.Sprintf("reschedulable during drain of %s (brief disruption)", deadTargets[0]), d)
+			} else {
+				apply(wlID, model.ImpactOutage, fmt.Sprintf("all runtime target(s) down (%s)", deadTargets[0]), d)
+			}
 		} else {
 			src := ""
 			if len(deadTargets) > 0 {
@@ -379,6 +392,37 @@ func (g *MergedGraph) AnalyzeImpact(targetID, action string) (*model.ImpactRepor
 		OverallSeverity: model.ImpactSafe,
 	}
 
+	clusterLostQuorum := make(map[string]bool)
+	for _, q := range quorumMap {
+		if q.Status == model.ImpactOutage {
+			clusterLostQuorum[q.ClusterID] = true
+		}
+	}
+	isAbsorbedForSeverity := func(id string) bool {
+		if _, hasPeer := g.survivingReplicationPeer(id, failed); hasPeer {
+			return true
+		}
+		e, ok := g.Entities[id]
+		if !ok || (e.Kind != model.KindCompute && e.Kind != model.KindHost) {
+			return false
+		}
+		hasCluster := false
+		for _, edge := range g.outgoing[id] {
+			if edge.Kind != model.EdgeMemberOf || !isVotingMemberEdge(edge) {
+				continue
+			}
+			cl, ok := g.Entities[edge.To]
+			if !ok || cl.Quorum == nil {
+				continue
+			}
+			hasCluster = true
+			if clusterLostQuorum[cl.ID] {
+				return false
+			}
+		}
+		return hasCluster
+	}
+
 	for _, item := range impactMap {
 		if item.Depth == 1 {
 			report.Direct = append(report.Direct, item)
@@ -386,7 +430,11 @@ func (g *MergedGraph) AnalyzeImpact(targetID, action string) (*model.ImpactRepor
 			report.Transitive = append(report.Transitive, item)
 		}
 		if item.Severity == model.ImpactOutage {
-			if item.Criticality == model.CriticalityCritical {
+			if isAbsorbedForSeverity(item.EntityID) {
+				if report.OverallSeverity == model.ImpactSafe {
+					report.OverallSeverity = model.ImpactDegraded
+				}
+			} else if item.Criticality == model.CriticalityCritical {
 				report.OverallSeverity = model.ImpactCritical
 			} else if report.OverallSeverity != model.ImpactCritical {
 				report.OverallSeverity = model.ImpactOutage
@@ -619,6 +667,50 @@ func isVotingMemberEdge(e model.Edge) bool {
 
 func isEntityPreDown(e *model.Entity) bool {
 	return e != nil && (e.Status == model.StatusDown || e.Status == model.StatusStopped)
+}
+
+func (g *MergedGraph) canRescheduleOnDrain(wlID string, deadTargets []string, failed map[string]bool) bool {
+	ent, ok := g.Entities[wlID]
+	if !ok || ent.Kind != model.KindWorkload {
+		return false
+	}
+	if hasTag(ent, "pinned") || hasTag(ent, "local-storage") {
+		return false
+	}
+	if ent.Attributes != nil {
+		if v, ok := ent.Attributes["pinned"].(bool); ok && v {
+			return false
+		}
+		if v, ok := ent.Attributes["host_network"].(bool); ok && v {
+			return false
+		}
+		if mgr, ok := ent.Attributes["manager"].(string); ok && mgr == "systemd" {
+			return false
+		}
+		if rt, ok := ent.Attributes["runtime"].(string); ok && rt == "docker" {
+			return false
+		}
+		if kind, ok := ent.Attributes["k8s_kind"].(string); ok && strings.EqualFold(kind, "daemonset") {
+			return false
+		}
+	}
+	// Workload can reschedule if any dead compute target belongs to a cluster with >=1 surviving compute member.
+	for _, dt := range deadTargets {
+		for _, e := range g.outgoing[dt] {
+			if e.Kind != model.EdgeMemberOf {
+				continue
+			}
+			for _, mEdge := range g.incoming[e.To] {
+				if mEdge.Kind != model.EdgeMemberOf || mEdge.From == dt || failed[mEdge.From] {
+					continue
+				}
+				if peer, ok := g.Entities[mEdge.From]; ok && peer.Kind == model.KindCompute && !isEntityPreDown(peer) {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }
 
 func isAutoFailoverReplicationEdge(e model.Edge) bool {

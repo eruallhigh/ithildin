@@ -33,6 +33,19 @@
         }
       }
     },
+    "policy": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "default_on_impact": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string",
+            "enum": ["pass", "warn", "block", "PASS", "WARN", "BLOCK"]
+          }
+        }
+      }
+    },
     "collectors": {
       "type": "array",
       "items": {

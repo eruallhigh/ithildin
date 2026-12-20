@@ -129,9 +129,9 @@ Point any MCP-compatible client (Antigravity, Claude Code, Cursor, Codex) at `it
 
 ---
 
-## Enforced Guardrails (PreToolUse Hook)
+## Best-Effort Enforced Guardrails (PreToolUse Hook)
 
-Turn guardrails from advisory MCP checks into hard blocks before an AI agent executes disruptive shell commands (`kubectl drain/cordon/delete`, `ssh ... reboot/shutdown/zpool destroy/qm stop`, `virsh`, `docker stop/rm`, `systemctl stop`):
+Turn guardrails from advisory MCP checks into **best-effort enforcement** before an AI agent executes disruptive shell commands (`kubectl [--context ...] drain/cordon/delete [nodes/]<name>`, `ssh ... [--] reboot/shutdown/zpool destroy/qm stop`, heredocs, `timeout`/`nohup`/`nice`/`env`/`watch`/`eval`, `bash -c`, pipes, and `$(...)` substitutions):
 
 ```json
 {
@@ -153,9 +153,10 @@ Turn guardrails from advisory MCP checks into hard blocks before an AI agent exe
 
 See [`examples/hooks/claude-settings.json`](examples/hooks/claude-settings.json) and [`examples/hooks/pre-tool-use.sh`](examples/hooks/pre-tool-use.sh).
 
-- Accepts Claude Code (`tool_input.command`), Antigravity (`tool_input.CommandLine`), or flat (`{"command": "..."}`) stdin JSON, or `--command "..."`.
+- Accepts Claude Code (`tool_input.command`), Antigravity (`tool_input.CommandLine`), or flat (`{"command": "..."}`) stdin JSON (honoring `cwd`/`Cwd` when `--dir` is not explicitly set), or `--command "..."`.
 - Silently exits `0` in repositories without `.ithildin/` or on non-shell tools, so it is safe to enable globally.
-- Exits `2` and emits `{"decision":"block","reason":"..."}` on stdout (plus linked runbook commands on stderr) whenever a guardrail returns `BLOCK` (or `WARN` when `--strict` is set).
+- Exits `2` and emits `{"decision":"block","reason":"..."}` on stdout (plus linked runbook commands on stderr) whenever a guardrail (or the default high-impact policy `policy.default_on_impact`: `OUTAGE: warn`, `CRITICAL: block`) returns `BLOCK` (or `WARN` when `--strict` is set).
+- **Limitations:** Static shell parsing is best-effort — it cannot evaluate runtime shell variables, `xargs`, or arbitrary scripts (`python -c`, custom binaries). Use OS/RBAC permissions alongside `ithildin` for hard security boundaries.
 
 ---
 

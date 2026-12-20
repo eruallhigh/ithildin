@@ -15,14 +15,15 @@ const DefaultMaxObservedAge = 24 * time.Hour
 
 // MergedGraph combines declared intent with live observed state and drift findings.
 type MergedGraph struct {
-	Entities       map[string]*model.Entity
-	Edges          []model.Edge
-	Guardrails     []model.Guardrail
-	Runbooks       map[string]model.Runbook
-	Drift          []model.DriftFinding
-	HasObs         bool
-	ObservedAt     string
-	MaxObservedAge time.Duration
+	Entities        map[string]*model.Entity
+	Edges           []model.Edge
+	Guardrails      []model.Guardrail
+	Runbooks        map[string]model.Runbook
+	Drift           []model.DriftFinding
+	HasObs          bool
+	ObservedAt      string
+	MaxObservedAge  time.Duration
+	DefaultOnImpact map[model.ImpactSeverity]string
 
 	outgoing       map[string][]model.Edge
 	incoming       map[string][]model.Edge
@@ -38,12 +39,31 @@ func Reconcile(intent *model.IntentDocument, observed *model.ObservedState) *Mer
 
 // ReconcileWithConfig merges an IntentDocument and optional ObservedState, applying DriftConfig filters.
 func ReconcileWithConfig(intent *model.IntentDocument, observed *model.ObservedState, driftCfg *model.DriftConfig) *MergedGraph {
+	return ReconcileWithOptions(intent, observed, driftCfg, nil)
+}
+
+// ReconcileWithOptions merges an IntentDocument and optional ObservedState, applying DriftConfig and PolicyConfig.
+func ReconcileWithOptions(intent *model.IntentDocument, observed *model.ObservedState, driftCfg *model.DriftConfig, policyCfg *model.PolicyConfig) *MergedGraph {
+	defaultPolicy := map[model.ImpactSeverity]string{
+		model.ImpactOutage:   "WARN",
+		model.ImpactCritical: "BLOCK",
+	}
+	if policyCfg != nil && len(policyCfg.DefaultOnImpact) > 0 {
+		for k, v := range policyCfg.DefaultOnImpact {
+			sev := model.ImpactSeverity(strings.ToUpper(strings.TrimSpace(k)))
+			out := strings.ToUpper(strings.TrimSpace(v))
+			if out == "PASS" || out == "WARN" || out == "BLOCK" {
+				defaultPolicy[sev] = out
+			}
+		}
+	}
 	g := &MergedGraph{
-		Entities:       make(map[string]*model.Entity),
-		Runbooks:       make(map[string]model.Runbook),
-		MaxObservedAge: DefaultMaxObservedAge,
-		outgoing:       make(map[string][]model.Edge),
-		incoming:       make(map[string][]model.Edge),
+		Entities:        make(map[string]*model.Entity),
+		Runbooks:        make(map[string]model.Runbook),
+		MaxObservedAge:  DefaultMaxObservedAge,
+		DefaultOnImpact: defaultPolicy,
+		outgoing:        make(map[string][]model.Edge),
+		incoming:        make(map[string][]model.Edge),
 	}
 	if driftCfg != nil && strings.TrimSpace(driftCfg.MaxObservedAge) != "" {
 		if d, err := ParseDurationExt(driftCfg.MaxObservedAge); err == nil && d > 0 {
