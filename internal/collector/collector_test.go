@@ -29,6 +29,86 @@ func TestGitRepoCollector(t *testing.T) {
 	}
 }
 
+func TestGitRepoCollectorComposeDependsOnAndVolumes(t *testing.T) {
+	dir := t.TempDir()
+	compose := `services:
+  web:
+    image: myapp:1.0
+    ports:
+      - "8080:8080"
+    depends_on:
+      - db
+      - cache
+    volumes:
+      - ./src:/app
+      - uploads:/data/uploads
+  worker:
+    image: myapp-worker:1.0
+    depends_on:
+      db:
+        condition: service_healthy
+    volumes:
+      - type: volume
+        source: uploads
+        target: /data/uploads
+  db:
+    image: postgres:16
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+  cache:
+    image: redis:7
+volumes:
+  pgdata: {}
+  uploads: {}
+`
+	if err := os.WriteFile(filepath.Join(dir, "compose.yaml"), []byte(compose), 0o644); err != nil {
+		t.Fatalf("write compose.yaml: %v", err)
+	}
+
+	col := NewGitRepoCollector("repo", dir)
+	frag, err := col.Collect(context.Background(), nil)
+	if err != nil {
+		t.Fatalf("Collect failed: %v", err)
+	}
+	if errs := model.ValidateFragment(frag); len(errs) != 0 {
+		t.Fatalf("invalid fragment: %v", errs)
+	}
+	hasEntity := func(id string) bool {
+		for _, e := range frag.Entities {
+			if e.ID == id {
+				return true
+			}
+		}
+		return false
+	}
+	hasEdge := func(from string, typ model.EdgeKind, to string) bool {
+		for _, e := range frag.Edges {
+			if e.From == from && e.Kind == typ && e.To == to {
+				return true
+			}
+		}
+		return false
+	}
+	for _, id := range []string{"code:compose:web", "code:compose:worker", "code:compose:db", "code:compose:cache", "storage:compose:pgdata", "storage:compose:uploads"} {
+		if !hasEntity(id) {
+			t.Errorf("expected entity %q, got %+v", id, frag.Entities)
+		}
+	}
+	wantEdges := []model.Edge{
+		{From: "code:compose:web", Kind: model.EdgeDependsOn, To: "code:compose:db"},
+		{From: "code:compose:web", Kind: model.EdgeDependsOn, To: "code:compose:cache"},
+		{From: "code:compose:worker", Kind: model.EdgeDependsOn, To: "code:compose:db"},
+		{From: "code:compose:web", Kind: model.EdgeMounts, To: "storage:compose:uploads"},
+		{From: "code:compose:worker", Kind: model.EdgeMounts, To: "storage:compose:uploads"},
+		{From: "code:compose:db", Kind: model.EdgeMounts, To: "storage:compose:pgdata"},
+	}
+	for _, w := range wantEdges {
+		if !hasEdge(w.From, w.Kind, w.To) {
+			t.Errorf("expected edge %s -[%s]-> %s; got edges: %+v", w.From, w.Kind, w.To, frag.Edges)
+		}
+	}
+}
+
 func TestExternalPluginCollector(t *testing.T) {
 	dir := t.TempDir()
 	pluginDir := filepath.Join(dir, ".ithildin", "plugins")

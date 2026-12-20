@@ -65,6 +65,125 @@ func TestKubernetesCollector(t *testing.T) {
 	}
 }
 
+func TestKubernetesIngressHTTPRouteAndPVCMounts(t *testing.T) {
+	r := mockRunner{fn: func(name string, args ...string) ([]byte, error) {
+		joined := strings.Join(args, " ")
+		switch {
+		case strings.Contains(joined, "get nodes"):
+			return []byte(`{"items":[
+				{"metadata":{"name":"n1","labels":{"node-role.kubernetes.io/control-plane":"true"}},"status":{"addresses":[{"type":"InternalIP","address":"10.0.0.1"}],"conditions":[{"type":"Ready","status":"True"}]}}
+			]}`), nil
+		case strings.Contains(joined, "get deployments"):
+			return []byte(`{"items":[
+				{
+					"metadata":{"name":"web","namespace":"app"},
+					"spec":{
+						"replicas":2,
+						"template":{
+							"metadata":{"labels":{"app":"web","tier":"frontend"}},
+							"spec":{
+								"containers":[{"image":"nginx:1"}],
+								"volumes":[{"name":"data","persistentVolumeClaim":{"claimName":"web-data"}}]
+							}
+						}
+					},
+					"status":{"readyReplicas":2}
+				},
+				{
+					"metadata":{"name":"api","namespace":"app"},
+					"spec":{
+						"replicas":1,
+						"template":{
+							"metadata":{"labels":{"app":"api"}},
+							"spec":{"containers":[{"image":"api:1"}]}
+						}
+					},
+					"status":{"readyReplicas":1}
+				}
+			]}`), nil
+		case strings.Contains(joined, "get pv"):
+			return []byte(`{"items":[
+				{"metadata":{"name":"pv-web-data"},"spec":{"capacity":{"storage":"20Gi"},"storageClassName":"smb","claimRef":{"namespace":"app","name":"web-data"}},"status":{"phase":"Bound"}}
+			]}`), nil
+		case strings.Contains(joined, "get services"):
+			return []byte(`{"items":[
+				{"metadata":{"name":"web-svc","namespace":"app"},"spec":{"selector":{"app":"web"}}},
+				{"metadata":{"name":"api-svc","namespace":"app"},"spec":{"selector":{"app":"api"}}}
+			]}`), nil
+		case strings.Contains(joined, "get ingresses"):
+			return []byte(`{"items":[
+				{
+					"metadata":{"name":"web-ing","namespace":"app"},
+					"spec":{
+						"ingressClassName":"nginx",
+						"rules":[{"host":"app.example.com","http":{"paths":[{"path":"/","backend":{"service":{"name":"web-svc"}}}]}}]
+					}
+				}
+			]}`), nil
+		case strings.Contains(joined, "get httproutes.gateway.networking.k8s.io"):
+			return []byte(`{"items":[
+				{
+					"metadata":{"name":"api-route","namespace":"app"},
+					"spec":{
+						"hostnames":["api.example.com"],
+						"rules":[{"backendRefs":[{"name":"api-svc"}]}]
+					}
+				}
+			]}`), nil
+		case strings.Contains(joined, "get lease"):
+			return []byte(`{"spec":{"holderIdentity":"n1"}}`), nil
+		default:
+			return []byte(`{"items":[]}`), nil
+		}
+	}}
+
+	col := NewKubernetesCollector("k8s", r)
+	frag, err := col.Collect(context.Background(), map[string]any{
+		"cluster_name": "prod",
+		"vip_lease":    "kube-system/vip-lock",
+		"vip_id":       "vip:main",
+	})
+	if err != nil {
+		t.Fatalf("Collect failed: %v", err)
+	}
+	if errs := model.ValidateFragment(frag); len(errs) != 0 {
+		t.Fatalf("invalid fragment: %v", errs)
+	}
+	hasEntity := func(id string) bool {
+		for _, e := range frag.Entities {
+			if e.ID == id {
+				return true
+			}
+		}
+		return false
+	}
+	hasEdge := func(from string, typ model.EdgeKind, to string) bool {
+		for _, e := range frag.Edges {
+			if e.From == from && e.Kind == typ && e.To == to {
+				return true
+			}
+		}
+		return false
+	}
+	for _, id := range []string{"route:app.example.com", "route:api.example.com", "storage:k8s/pv-web-data"} {
+		if !hasEntity(id) {
+			t.Errorf("expected entity %q, got %+v", id, frag.Entities)
+		}
+	}
+	wantEdges := []model.Edge{
+		{From: "workload:app/web", Kind: model.EdgeMounts, To: "storage:k8s/pv-web-data"},
+		{From: "route:app.example.com", Kind: model.EdgeRoutesTo, To: "workload:app/web"},
+		{From: "route:app.example.com", Kind: model.EdgeRoutesTo, To: "vip:main"},
+		{From: "route:api.example.com", Kind: model.EdgeRoutesTo, To: "workload:app/api"},
+		{From: "route:api.example.com", Kind: model.EdgeRoutesTo, To: "vip:main"},
+	}
+	for _, w := range wantEdges {
+		if !hasEdge(w.From, w.Kind, w.To) {
+			t.Errorf("expected edge %s -[%s]-> %s; got edges: %+v", w.From, w.Kind, w.To, frag.Edges)
+		}
+	}
+}
+
 func TestProxmoxCollector(t *testing.T) {
 	out := `===SEC:host===
 hv1

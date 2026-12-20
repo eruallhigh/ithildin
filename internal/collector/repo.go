@@ -81,6 +81,15 @@ func (c *GitRepoCollector) Collect(ctx context.Context, target map[string]any) (
 		seen[e.ID] = true
 		frag.Entities = append(frag.Entities, e)
 	}
+	seenEdge := make(map[string]bool)
+	addEdge := func(e model.Edge) {
+		key := e.From + "|" + string(e.Kind) + "|" + e.To
+		if seenEdge[key] {
+			return
+		}
+		seenEdge[key] = true
+		frag.Edges = append(frag.Edges, e)
+	}
 
 	err := filepath.WalkDir(scanRoot, func(path string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
@@ -142,8 +151,12 @@ func (c *GitRepoCollector) Collect(ctx context.Context, target map[string]any) (
 				})
 			}
 		case isComposeFile(base):
-			for _, ent := range parseComposeFile(path, rel) {
+			ents, edges := parseComposeFile(path, rel)
+			for _, ent := range ents {
 				addEntity(ent)
+			}
+			for _, edge := range edges {
+				addEdge(edge)
 			}
 		case strings.HasSuffix(base, ".yaml") || strings.HasSuffix(base, ".yml"):
 			for _, ent := range parseK8sYAML(path, rel) {
@@ -158,6 +171,15 @@ func (c *GitRepoCollector) Collect(ctx context.Context, target map[string]any) (
 
 	sort.Slice(frag.Entities, func(i, j int) bool {
 		return frag.Entities[i].ID < frag.Entities[j].ID
+	})
+	sort.Slice(frag.Edges, func(i, j int) bool {
+		if frag.Edges[i].From != frag.Edges[j].From {
+			return frag.Edges[i].From < frag.Edges[j].From
+		}
+		if frag.Edges[i].Kind != frag.Edges[j].Kind {
+			return frag.Edges[i].Kind < frag.Edges[j].Kind
+		}
+		return frag.Edges[i].To < frag.Edges[j].To
 	})
 	return frag, nil
 }
@@ -222,27 +244,62 @@ func parsePyProjectName(path string) string {
 	return ""
 }
 
-func parseComposeFile(path, rel string) []model.Entity {
+func parseComposeFile(path, rel string) ([]model.Entity, []model.Edge) {
 	raw, err := os.ReadFile(path)
 	if err != nil {
-		return nil
+		return nil, nil
 	}
 	var obj struct {
 		Services map[string]struct {
-			Image string `yaml:"image"`
+			Image     string `yaml:"image"`
+			DependsOn any    `yaml:"depends_on"`
+			Ports     []any  `yaml:"ports"`
+			Volumes   []any  `yaml:"volumes"`
 		} `yaml:"services"`
+		Volumes map[string]any `yaml:"volumes"`
 	}
 	if err := yaml.Unmarshal(raw, &obj); err != nil || len(obj.Services) == 0 {
-		return nil
+		return nil, nil
 	}
+
 	var out []model.Entity
-	for name, svc := range obj.Services {
+	var edges []model.Edge
+
+	volNames := make([]string, 0, len(obj.Volumes))
+	for v := range obj.Volumes {
+		volNames = append(volNames, v)
+	}
+	sort.Strings(volNames)
+	for _, vol := range volNames {
+		out = append(out, model.Entity{
+			ID:          "storage:compose:" + sanitizeID(vol),
+			Kind:        model.KindStorage,
+			Name:        vol,
+			Layer:       "data",
+			Status:      model.StatusHealthy,
+			Description: "Docker Compose named volume defined in " + rel,
+			Attributes:  map[string]any{"type": "compose-volume", "path": rel},
+		})
+	}
+
+	svcNames := make([]string, 0, len(obj.Services))
+	for name := range obj.Services {
+		svcNames = append(svcNames, name)
+	}
+	sort.Strings(svcNames)
+
+	for _, name := range svcNames {
+		svc := obj.Services[name]
+		svcID := "code:compose:" + sanitizeID(name)
 		attrs := map[string]any{"type": "compose-service", "path": rel}
 		if svc.Image != "" {
 			attrs["image"] = svc.Image
 		}
+		if ports := parseComposePorts(svc.Ports); len(ports) > 0 {
+			attrs["ports"] = ports
+		}
 		out = append(out, model.Entity{
-			ID:          "code:compose:" + sanitizeID(name),
+			ID:          svcID,
 			Kind:        model.KindCodeUnit,
 			Name:        name,
 			Layer:       "code",
@@ -250,7 +307,96 @@ func parseComposeFile(path, rel string) []model.Entity {
 			Description: "Docker Compose service defined in " + rel,
 			Attributes:  attrs,
 		})
+
+		for _, dep := range parseComposeDependsOn(svc.DependsOn) {
+			if _, ok := obj.Services[dep]; ok && dep != name {
+				edges = append(edges, model.Edge{
+					From: svcID,
+					To:   "code:compose:" + sanitizeID(dep),
+					Kind: model.EdgeDependsOn,
+				})
+			}
+		}
+
+		for _, vol := range parseComposeVolumeMounts(svc.Volumes) {
+			if _, ok := obj.Volumes[vol]; ok {
+				edges = append(edges, model.Edge{
+					From: svcID,
+					To:   "storage:compose:" + sanitizeID(vol),
+					Kind: model.EdgeMounts,
+				})
+			}
+		}
 	}
+	return out, edges
+}
+
+func parseComposeDependsOn(v any) []string {
+	var deps []string
+	switch t := v.(type) {
+	case []any:
+		for _, item := range t {
+			if s, ok := item.(string); ok && s != "" {
+				deps = append(deps, s)
+			}
+		}
+	case map[string]any:
+		for k := range t {
+			if k != "" {
+				deps = append(deps, k)
+			}
+		}
+	}
+	sort.Strings(deps)
+	return deps
+}
+
+func parseComposePorts(ports []any) []string {
+	var out []string
+	for _, p := range ports {
+		switch t := p.(type) {
+		case string:
+			if t != "" {
+				out = append(out, t)
+			}
+		case int:
+			out = append(out, fmt.Sprintf("%d", t))
+		case map[string]any:
+			pub := fmt.Sprint(t["published"])
+			tgt := fmt.Sprint(t["target"])
+			if tgt != "" && tgt != "<nil>" {
+				if pub != "" && pub != "<nil>" {
+					out = append(out, pub+":"+tgt)
+				} else {
+					out = append(out, tgt)
+				}
+			}
+		}
+	}
+	return out
+}
+
+func parseComposeVolumeMounts(vols []any) []string {
+	var out []string
+	for _, v := range vols {
+		switch t := v.(type) {
+		case string:
+			parts := strings.SplitN(t, ":", 2)
+			if len(parts) == 2 {
+				src := strings.TrimSpace(parts[0])
+				if src != "" && !strings.HasPrefix(src, ".") && !strings.HasPrefix(src, "/") && !strings.HasPrefix(src, "~") {
+					out = append(out, src)
+				}
+			}
+		case map[string]any:
+			typ, _ := t["type"].(string)
+			src, _ := t["source"].(string)
+			if (typ == "" || typ == "volume") && src != "" && !strings.HasPrefix(src, ".") && !strings.HasPrefix(src, "/") && !strings.HasPrefix(src, "~") {
+				out = append(out, src)
+			}
+		}
+	}
+	sort.Strings(out)
 	return out
 }
 

@@ -161,6 +161,8 @@ func RunAllWithOptions(ctx context.Context, cfg *model.Config, rootDir, filterNa
 			jobs = append(jobs, job{cfg: cc, col: NewLinuxHostCollector(cc.Name, nil)})
 		case "docker":
 			jobs = append(jobs, job{cfg: cc, col: NewDockerCollector(cc.Name, nil)})
+		case "terraform", "opentofu":
+			jobs = append(jobs, job{cfg: cc, col: NewTerraformCollector(cc.Name, rootDir, nil)})
 		default:
 			binPath, err := ResolvePluginWithOptions(rootDir, cc.Type, opts.AllowLocalPlugins)
 			if err != nil {

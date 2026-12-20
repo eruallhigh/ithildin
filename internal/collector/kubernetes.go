@@ -248,6 +248,10 @@ func (c *KubernetesCollector) Collect(ctx context.Context, target map[string]any
 	}
 
 	// 3. Workloads: Deployments, StatefulSets, DaemonSets, CronJobs
+	workloadLabels := make(map[string]map[string]string)
+	workloadNS := make(map[string]string)
+	workloadPVCs := make(map[string][]string)
+
 	for _, resType := range []string{"deployments", "statefulsets", "daemonsets", "cronjobs"} {
 		raw, err := c.kubectlJSON(ctx, base, resType, "-A")
 		if err != nil {
@@ -264,11 +268,19 @@ func (c *KubernetesCollector) Collect(ctx context.Context, target map[string]any
 					Replicas *int   `json:"replicas"`
 					Schedule string `json:"schedule"`
 					Template struct {
+						Metadata struct {
+							Labels map[string]string `json:"labels"`
+						} `json:"metadata"`
 						Spec struct {
 							HostNetwork bool `json:"hostNetwork"`
 							Containers  []struct {
 								Image string `json:"image"`
 							} `json:"containers"`
+							Volumes []struct {
+								PersistentVolumeClaim *struct {
+									ClaimName string `json:"claimName"`
+								} `json:"persistentVolumeClaim"`
+							} `json:"volumes"`
 						} `json:"spec"`
 					} `json:"template"`
 				} `json:"spec"`
@@ -337,6 +349,15 @@ func (c *KubernetesCollector) Collect(ctx context.Context, target map[string]any
 				Status:     status,
 				Attributes: attrs,
 			})
+			workloadNS[wlID] = ns
+			if len(item.Spec.Template.Metadata.Labels) > 0 {
+				workloadLabels[wlID] = item.Spec.Template.Metadata.Labels
+			}
+			for _, vol := range item.Spec.Template.Spec.Volumes {
+				if vol.PersistentVolumeClaim != nil && vol.PersistentVolumeClaim.ClaimName != "" {
+					workloadPVCs[wlID] = append(workloadPVCs[wlID], ns+"/"+vol.PersistentVolumeClaim.ClaimName)
+				}
+			}
 			key := ns + "/" + item.Metadata.Name
 			var nodes []string
 			for n := range podNodes[key] {
@@ -447,7 +468,8 @@ func (c *KubernetesCollector) Collect(ctx context.Context, target map[string]any
 		}
 	}
 
-	// 5. PersistentVolumes (network & local storage visibility)
+	// 5. PersistentVolumes (network & local storage visibility) + workload PVC mounts
+	claimToPV := make(map[string]string)
 	if pvRaw, err := c.kubectlJSON(ctx, base, "pv"); err == nil {
 		var pvList struct {
 			Items []struct {
@@ -501,8 +523,12 @@ func (c *KubernetesCollector) Collect(ctx context.Context, target map[string]any
 						}
 					}
 				}
+				pvEntID := "storage:k8s/" + sanitizeID(pv.Metadata.Name)
+				if pv.Spec.ClaimRef != nil && pv.Spec.ClaimRef.Namespace != "" && pv.Spec.ClaimRef.Name != "" {
+					claimToPV[pv.Spec.ClaimRef.Namespace+"/"+pv.Spec.ClaimRef.Name] = pvEntID
+				}
 				frag.Entities = append(frag.Entities, model.Entity{
-					ID:         "storage:k8s/" + sanitizeID(pv.Metadata.Name),
+					ID:         pvEntID,
 					Kind:       model.KindStorage,
 					Name:       pv.Metadata.Name,
 					Layer:      "data",
@@ -513,7 +539,21 @@ func (c *KubernetesCollector) Collect(ctx context.Context, target map[string]any
 		}
 	}
 
+	// Wire workload -> PV mounts edges from PVC claim references.
+	for wlID, claims := range workloadPVCs {
+		for _, claimKey := range claims {
+			if pvID, ok := claimToPV[claimKey]; ok {
+				frag.Edges = append(frag.Edges, model.Edge{
+					From: wlID,
+					To:   pvID,
+					Kind: model.EdgeMounts,
+				})
+			}
+		}
+	}
+
 	// 6. Optional VIP Lease holder (e.g. kube-vip)
+	vipEmitted := false
 	if vipLease != "" {
 		parts := strings.SplitN(vipLease, "/", 2)
 		if len(parts) == 2 {
@@ -524,6 +564,7 @@ func (c *KubernetesCollector) Collect(ctx context.Context, target map[string]any
 					} `json:"spec"`
 				}
 				if err := json.Unmarshal(leaseRaw, &lease); err == nil && lease.Spec.HolderIdentity != "" {
+					vipEmitted = true
 					frag.Entities = append(frag.Entities, model.Entity{
 						ID:          vipID,
 						Kind:        model.KindVIP,
@@ -543,6 +584,200 @@ func (c *KubernetesCollector) Collect(ctx context.Context, target map[string]any
 		}
 	}
 
+	// 7. Services -> Workloads selector map, then Ingress & Gateway API HTTPRoute auto-wiring.
+	svcToWorkloads := make(map[string][]string)
+	if svcRaw, err := c.kubectlJSON(ctx, base, "services", "-A"); err == nil {
+		var svcList struct {
+			Items []struct {
+				Metadata struct {
+					Name      string `json:"name"`
+					Namespace string `json:"namespace"`
+				} `json:"metadata"`
+				Spec struct {
+					Selector map[string]string `json:"selector"`
+				} `json:"spec"`
+			} `json:"items"`
+		}
+		if err := json.Unmarshal(svcRaw, &svcList); err == nil {
+			for _, svc := range svcList.Items {
+				ns := svc.Metadata.Namespace
+				if !inScope(ns) || len(svc.Spec.Selector) == 0 {
+					continue
+				}
+				var matched []string
+				for wlID, labels := range workloadLabels {
+					if workloadNS[wlID] != ns {
+						continue
+					}
+					if selectorMatches(svc.Spec.Selector, labels) {
+						matched = append(matched, wlID)
+					}
+				}
+				sort.Strings(matched)
+				if len(matched) > 0 {
+					svcToWorkloads[ns+"/"+svc.Metadata.Name] = matched
+				}
+			}
+		}
+	}
+
+	routeSeen := make(map[string]bool)
+	addRoute := func(host, sourceKind string, backendWlIDs []string) {
+		host = strings.TrimSpace(strings.ToLower(host))
+		if host == "" || strings.HasPrefix(host, "*") {
+			return
+		}
+		routeID := "route:" + sanitizeID(host)
+		if !routeSeen[routeID] {
+			routeSeen[routeID] = true
+			frag.Entities = append(frag.Entities, model.Entity{
+				ID:         routeID,
+				Kind:       model.KindRoute,
+				Name:       host,
+				Layer:      "edge",
+				Status:     model.StatusHealthy,
+				Addresses:  []string{"https://" + host},
+				Attributes: map[string]any{"source": sourceKind},
+			})
+			if vipEmitted {
+				frag.Edges = append(frag.Edges, model.Edge{From: routeID, To: vipID, Kind: model.EdgeRoutesTo})
+			}
+		}
+		for _, wlID := range backendWlIDs {
+			frag.Edges = append(frag.Edges, model.Edge{From: routeID, To: wlID, Kind: model.EdgeRoutesTo})
+		}
+	}
+
+	// 7a. Standard networking.k8s.io/v1 Ingresses
+	if ingRaw, err := c.kubectlJSON(ctx, base, "ingresses", "-A"); err == nil {
+		var ingList struct {
+			Items []struct {
+				Metadata struct {
+					Name      string `json:"name"`
+					Namespace string `json:"namespace"`
+				} `json:"metadata"`
+				Spec struct {
+					Rules []struct {
+						Host string `json:"host"`
+						HTTP *struct {
+							Paths []struct {
+								Backend struct {
+									Service *struct {
+										Name string `json:"name"`
+									} `json:"service"`
+								} `json:"backend"`
+							} `json:"paths"`
+						} `json:"http"`
+					} `json:"rules"`
+				} `json:"spec"`
+			} `json:"items"`
+		}
+		if err := json.Unmarshal(ingRaw, &ingList); err == nil {
+			for _, ing := range ingList.Items {
+				ns := ing.Metadata.Namespace
+				if !inScope(ns) {
+					continue
+				}
+				for _, rule := range ing.Spec.Rules {
+					if rule.Host == "" {
+						continue
+					}
+					var backends []string
+					if rule.HTTP != nil {
+						for _, p := range rule.HTTP.Paths {
+							if p.Backend.Service != nil && p.Backend.Service.Name != "" {
+								backends = append(backends, svcToWorkloads[ns+"/"+p.Backend.Service.Name]...)
+							}
+						}
+					}
+					addRoute(rule.Host, "k8s-ingress", backends)
+				}
+			}
+		}
+	}
+
+	// 7b. Optional Gateway API HTTPRoutes (ignored cleanly if CRD not installed)
+	if hrRaw, err := c.kubectlJSON(ctx, base, "httproutes.gateway.networking.k8s.io", "-A"); err == nil {
+		var hrList struct {
+			Items []struct {
+				Metadata struct {
+					Name      string `json:"name"`
+					Namespace string `json:"namespace"`
+				} `json:"metadata"`
+				Spec struct {
+					Hostnames []string `json:"hostnames"`
+					Rules     []struct {
+						BackendRefs []struct {
+							Name      string `json:"name"`
+							Namespace string `json:"namespace"`
+						} `json:"backendRefs"`
+					} `json:"rules"`
+				} `json:"spec"`
+			} `json:"items"`
+		}
+		if err := json.Unmarshal(hrRaw, &hrList); err == nil {
+			for _, hr := range hrList.Items {
+				ns := hr.Metadata.Namespace
+				if !inScope(ns) {
+					continue
+				}
+				var backends []string
+				for _, r := range hr.Spec.Rules {
+					for _, ref := range r.BackendRefs {
+						refNS := ref.Namespace
+						if refNS == "" {
+							refNS = ns
+						}
+						if ref.Name != "" {
+							backends = append(backends, svcToWorkloads[refNS+"/"+ref.Name]...)
+						}
+					}
+				}
+				for _, host := range hr.Spec.Hostnames {
+					addRoute(host, "gateway-httproute", backends)
+				}
+			}
+		}
+	}
+
+	// Deduplicate and sort edges deterministically.
+	type edgeKey struct {
+		from string
+		to   string
+		kind model.EdgeKind
+	}
+	seenEdges := make(map[edgeKey]bool, len(frag.Edges))
+	dedupEdges := make([]model.Edge, 0, len(frag.Edges))
+	for _, e := range frag.Edges {
+		k := edgeKey{e.From, e.To, e.Kind}
+		if !seenEdges[k] {
+			seenEdges[k] = true
+			dedupEdges = append(dedupEdges, e)
+		}
+	}
+	sort.Slice(dedupEdges, func(i, j int) bool {
+		if dedupEdges[i].From != dedupEdges[j].From {
+			return dedupEdges[i].From < dedupEdges[j].From
+		}
+		if dedupEdges[i].To != dedupEdges[j].To {
+			return dedupEdges[i].To < dedupEdges[j].To
+		}
+		return dedupEdges[i].Kind < dedupEdges[j].Kind
+	})
+	frag.Edges = dedupEdges
+
 	sort.Slice(frag.Entities, func(i, j int) bool { return frag.Entities[i].ID < frag.Entities[j].ID })
 	return frag, nil
+}
+
+func selectorMatches(selector, labels map[string]string) bool {
+	if len(selector) == 0 || len(labels) == 0 {
+		return false
+	}
+	for k, v := range selector {
+		if labels[k] != v {
+			return false
+		}
+	}
+	return true
 }

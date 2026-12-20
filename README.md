@@ -55,8 +55,9 @@ make build
 
 | Collector `type` | Discovers | Target Options |
 |---|---|---|
-| `git-repo` | Go/Node/Python modules, Docker Compose services, K8s YAML manifests | `path` |
-| `kubernetes` | Nodes, voting/etcd quorum, Deployments/StatefulSets/DaemonSets/CronJobs, pod placement, CNPG PG clusters + replication, PVs, VIP leases | `cluster_name`, `context`, `kubeconfig`, `vip_lease`, `vip_id`, `namespaces` |
+| `terraform` / `opentofu` | Multi-cloud resources (AWS, GCP, Azure, Cloudflare, DO, Hetzner, Proxmox, K8s, Helm, Docker) from v4 `.tfstate` or `terraform`/`tofu show -json`, plus `depends_on`, DNS→LB `routes_to`, RDS `replicates_to` & `member_of` edges (strict non-secret attribute whitelist) | `path`, `paths`, `use_cli`, `binary`, `chdir` |
+| `git-repo` | Go/Node/Python modules, Docker Compose services + `depends_on` & named-volume `mounts` edges, K8s YAML manifests | `path` |
+| `kubernetes` | Nodes, voting/etcd quorum, Deployments/StatefulSets/DaemonSets/CronJobs, pod placement, CNPG PG clusters + replication, PVs + PVC `mounts` edges, Services + Ingress & Gateway API `HTTPRoute` `routes_to` edges, VIP leases | `cluster_name`, `context`, `kubeconfig`, `vip_lease`, `vip_id`, `namespaces` |
 | `proxmox` | PVE host, `pvecm` corosync quorum, VMs/LXCs, local ZFS pools (via read-only SSH) | `ssh`, `cluster_name`, `include_stopped` |
 | `libvirt` | KVM/QEMU VMs, vCPU/RAM/disks/MACs/autostart (local or SSH) | `ssh`, `host_id`, `include_stopped` |
 | `linux-host` | OS/kernel/CPU/RAM/IPs, ZFS pools, systemd unit health, mount checks (local or SSH) | `ssh`, `services`, `mounts`, `entity_id`, `entity_kind` |
@@ -124,7 +125,7 @@ Point any MCP-compatible client (Antigravity, Claude Code, Cursor, Codex) at `it
 - `ithildin summary [--json]` — reports `observed_at`, age, and staleness against `drift.max_observed_age` (default `24h`, supports `12h`, `7d`, etc.). Pair with the `fresh_observation` guardrail check (`max_age: 6h`) to prevent agents from acting on stale snapshots.
 - **Replication failover mode:** `replicates_to` edges default to automatic HA failover; set `attributes: { failover: manual }` (or `async` / `backup` / `cold`, or `auto_failover: false`) on backup replicas so they don't mask hard dependency outages.
 - **Untrusted-repository safety:** `ithildin discover --no-local-plugins` (or `ITHILDIN_NO_LOCAL_PLUGINS=1`) refuses to execute binaries inside `.ithildin/plugins/`, and `ithildin publish --no-hooks` (or `ITHILDIN_NO_HOOKS=1`) skips `publishers[].post_hook`. SSH targets starting with `-` are rejected and `--` is passed before the host.
-- **Example external collector plugin:** See [`examples/plugins/ithildin-collector-terraform-state`](examples/plugins/ithildin-collector-terraform-state) for a zero-dependency Python collector parsing Terraform v4 `terraform.tfstate` JSON. Cross-platform release builds are configured via [`.goreleaser.yaml`](.goreleaser.yaml).
+- **Example external collector plugin:** See [`examples/plugins/ithildin-collector-terraform-state`](examples/plugins/ithildin-collector-terraform-state) for a minimal external Python collector template (for production Terraform/OpenTofu discovery, prefer the built-in `terraform` / `opentofu` collector). Cross-platform release builds are configured via [`.goreleaser.yaml`](.goreleaser.yaml).
 - `ithildin mcp` — hot-reloads `.ithildin/intent/` and `observed.json` on every tool/resource call (no restart needed after editing intent or running `discover`).
 
 ---
