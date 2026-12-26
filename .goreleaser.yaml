@@ -47,7 +47,7 @@ homebrew_casks:
       name: homebrew-tap
       token: '{{ index .Env "HOMEBREW_TAP_GITHUB_TOKEN" }}'
     directory: Casks
-    homepage: "https://github.com/eruallhigh/ithildin"
+    homepage: "https://eruallhigh.github.io/ithildin/"
     description: "Operational blast-radius analysis and guardrails for Terraform, OpenTofu, and Kubernetes PRs"
     license: "MIT"
     skip_upload: '{{ if index .Env "HOMEBREW_TAP_GITHUB_TOKEN" }}auto{{ else }}true{{ end }}'
