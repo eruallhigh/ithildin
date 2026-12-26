@@ -1,0 +1,39 @@
+name: Resource Mapping or Outage Benchmark
+description: Request a new Terraform/K8s resource mapping or propose a real-world outage benchmark
+title: "[mapping]: "
+labels: ["enhancement"]
+body:
+  - type: dropdown
+    id: kind
+    attributes:
+      label: Request Type
+      options:
+        - New Terraform / OpenTofu resource mapping
+        - New Kubernetes / Gateway API / Helm resource rule
+        - New outage benchmark (examples/outage-benchmarks/)
+        - New CI/CD integration template
+    validations:
+      required: true
+
+  - type: input
+    id: resource
+    attributes:
+      label: Resource type(s) or provider
+      placeholder: "e.g., aws_rds_cluster_instance, google_sql_database_instance, CiliumNetworkPolicy"
+    validations:
+      required: true
+
+  - type: textarea
+    id: scenario
+    attributes:
+      label: Outage / Blast-radius scenario
+      description: What change triggers the outage, and what downstream resources break?
+    validations:
+      required: true
+
+  - type: textarea
+    id: example
+    attributes:
+      label: Example plan/manifest snippet (sanitized)
+      description: Optional minimal snippet illustrating the resource attributes and references.
+      render: text
