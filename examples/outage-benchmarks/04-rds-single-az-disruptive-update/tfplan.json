@@ -1,0 +1,26 @@
+{
+  "format_version": "1.2",
+  "prior_state": {
+    "values": {
+      "root_module": {
+        "resources": [
+          {"address": "aws_db_instance.orders", "mode": "managed", "type": "aws_db_instance", "name": "orders", "values": {"id": "orders-db", "identifier": "orders-db", "engine": "postgres", "multi_az": false}},
+          {"address": "aws_ecs_service.orders", "mode": "managed", "type": "aws_ecs_service", "name": "orders", "values": {"id": "svc-orders", "name": "orders-api"}, "depends_on": ["aws_db_instance.orders"]}
+        ]
+      }
+    }
+  },
+  "resource_changes": [
+    {
+      "address": "aws_db_instance.orders",
+      "mode": "managed",
+      "type": "aws_db_instance",
+      "name": "orders",
+      "change": {
+        "actions": ["update"],
+        "before": {"identifier": "orders-db", "instance_class": "db.t3.medium", "tags": {"env": "prod"}},
+        "after": {"identifier": "orders-db", "instance_class": "db.r6g.xlarge", "tags": {"env": "prod"}}
+      }
+    }
+  ]
+}

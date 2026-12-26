@@ -1,0 +1,62 @@
+{
+  "format_version": "1.2",
+  "prior_state": {
+    "values": {
+      "root_module": {
+        "child_modules": [
+          {
+            "address": "module.vpc",
+            "resources": [
+              {"address": "module.vpc.aws_subnet.private", "mode": "managed", "type": "aws_subnet", "name": "private", "values": {"id": "subnet-0abc"}}
+            ]
+          },
+          {
+            "address": "module.eks",
+            "resources": [
+              {"address": "module.eks.aws_eks_cluster.main", "mode": "managed", "type": "aws_eks_cluster", "name": "main", "values": {"id": "prod-eks", "name": "prod-eks"}}
+            ]
+          }
+        ]
+      }
+    }
+  },
+  "configuration": {
+    "root_module": {
+      "module_calls": {
+        "vpc": {
+          "module": {
+            "resources": [
+              {"address": "aws_subnet.private", "mode": "managed", "type": "aws_subnet", "name": "private"}
+            ],
+            "outputs": {
+              "private_subnet_id": {
+                "expression": {"references": ["aws_subnet.private.id"]}
+              }
+            }
+          }
+        },
+        "eks": {
+          "expressions": {
+            "subnet_id": {"references": ["module.vpc.private_subnet_id"]}
+          },
+          "module": {
+            "resources": [
+              {
+                "address": "aws_eks_cluster.main",
+                "mode": "managed",
+                "type": "aws_eks_cluster",
+                "name": "main",
+                "expressions": {
+                  "vpc_config": {"references": ["var.subnet_id"]}
+                }
+              }
+            ]
+          }
+        }
+      }
+    }
+  },
+  "resource_changes": [
+    {"address": "module.vpc.aws_subnet.private", "mode": "managed", "type": "aws_subnet", "name": "private", "change": {"actions": ["delete", "create"]}}
+  ]
+}

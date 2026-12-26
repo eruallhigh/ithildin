@@ -877,7 +877,7 @@ func ResolveEntity(g *graph.MergedGraph, det DetectedAction) *model.Entity {
 	}
 
 	// 1. Exact ID match.
-	if ent, ok := g.Entities[target]; ok {
+	if ent, ok := g.Entities[g.ResolveID(target)]; ok {
 		return ent
 	}
 
@@ -895,13 +895,29 @@ func ResolveEntity(g *graph.MergedGraph, det DetectedAction) *model.Entity {
 		return ent
 	}
 
-	// 3. Exact ID suffix match after last ':' or '/'.
+	// 3. Exact ID / alias suffix match after last ':' or '/'.
 	var suffixMatches []*model.Entity
 	for _, ent := range g.SortedEntities() {
-		id := strings.ToLower(ent.ID)
-		if idx := strings.LastIndexAny(id, ":/"); idx >= 0 && id[idx+1:] == lowerTarget {
-			suffixMatches = append(suffixMatches, ent)
-		} else if strings.Contains(lowerTarget, "/") && strings.HasSuffix(id, ":"+lowerTarget) {
+		matched := false
+		for _, rawID := range append([]string{ent.ID}, ent.Aliases...) {
+			id := strings.ToLower(rawID)
+			if idx := strings.LastIndexAny(id, ":/"); idx >= 0 && id[idx+1:] == lowerTarget {
+				matched = true
+				break
+			} else if strings.Contains(lowerTarget, "/") && strings.HasSuffix(id, ":"+lowerTarget) {
+				matched = true
+				break
+			}
+			// Match terraform destroy -target=<type>.<name> against :tf:<type>/<name> aliases.
+			if tfIdx := strings.Index(id, ":tf:"); tfIdx >= 0 {
+				tfAddr := strings.Replace(id[tfIdx+4:], "/", ".", 1)
+				if tfAddr == lowerTarget {
+					matched = true
+					break
+				}
+			}
+		}
+		if matched {
 			suffixMatches = append(suffixMatches, ent)
 		}
 	}
@@ -935,7 +951,7 @@ func ResolveEntity(g *graph.MergedGraph, det DetectedAction) *model.Entity {
 
 func matchByIDOrAddrOrName(g *graph.MergedGraph, raw string) *model.Entity {
 	lower := strings.ToLower(strings.TrimSpace(raw))
-	if ent, ok := g.Entities[raw]; ok {
+	if ent, ok := g.Entities[g.ResolveID(raw)]; ok {
 		return ent
 	}
 	if ent := matchByAddr(g, lower); ent != nil {

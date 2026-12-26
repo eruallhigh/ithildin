@@ -1,0 +1,30 @@
+name: Kubernetes PR Blast Radius
+
+on:
+  pull_request:
+    paths:
+      - "deploy/**"
+      - "k8s/**"
+      - ".ithildin/**"
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  k8s-impact:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Diff Kubernetes Manifests & Comment on PR
+        uses: eruallhigh/ithildin@v1
+        with:
+          k8s-git-base: ${{ github.event.pull_request.base.sha }}
+          k8s-head: k8s/
+          dir: .
+          fail-on: block
+          comment-behavior: quiet-when-safe
+          annotations: "true"

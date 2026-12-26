@@ -169,6 +169,51 @@ func (c *GitRepoCollector) Collect(ctx context.Context, target map[string]any) (
 		return nil, err
 	}
 
+	// Auto-wire defined_in edges from Compose services and K8s manifests to matching language code_units.
+	langByDir := make(map[string][]string)
+	langByName := make(map[string][]string)
+	for _, ent := range frag.Entities {
+		if !strings.HasPrefix(ent.ID, "code:go:") && !strings.HasPrefix(ent.ID, "code:node:") && !strings.HasPrefix(ent.ID, "code:py:") {
+			continue
+		}
+		if p, ok := ent.Attributes["path"].(string); ok && p != "" {
+			dirKey := filepath.ToSlash(filepath.Clean(filepath.Dir(p)))
+			langByDir[dirKey] = append(langByDir[dirKey], ent.ID)
+		}
+		baseName := strings.ToLower(strings.TrimSpace(ent.Name))
+		if idx := strings.LastIndexByte(baseName, '/'); idx >= 0 && idx+1 < len(baseName) {
+			baseName = baseName[idx+1:]
+		}
+		if baseName != "" {
+			langByName[baseName] = append(langByName[baseName], ent.ID)
+		}
+	}
+	for _, ent := range frag.Entities {
+		switch {
+		case strings.HasPrefix(ent.ID, "code:compose:"):
+			matched := false
+			if bc, ok := ent.Attributes["build_context"].(string); ok && bc != "" {
+				for _, targetID := range langByDir[bc] {
+					addEdge(model.Edge{From: ent.ID, To: targetID, Kind: model.EdgeDefinedIn})
+					matched = true
+				}
+			}
+			if !matched {
+				if targets := langByName[strings.ToLower(strings.TrimSpace(ent.Name))]; len(targets) == 1 {
+					addEdge(model.Edge{From: ent.ID, To: targets[0], Kind: model.EdgeDefinedIn})
+				}
+			}
+		case strings.HasPrefix(ent.ID, "code:k8s:"):
+			name := strings.ToLower(strings.TrimSpace(ent.Name))
+			if idx := strings.LastIndexByte(name, '/'); idx >= 0 && idx+1 < len(name) {
+				name = name[idx+1:]
+			}
+			if targets := langByName[name]; len(targets) == 1 {
+				addEdge(model.Edge{From: ent.ID, To: targets[0], Kind: model.EdgeDefinedIn})
+			}
+		}
+	}
+
 	sort.Slice(frag.Entities, func(i, j int) bool {
 		return frag.Entities[i].ID < frag.Entities[j].ID
 	})
@@ -252,6 +297,7 @@ func parseComposeFile(path, rel string) ([]model.Entity, []model.Edge) {
 	var obj struct {
 		Services map[string]struct {
 			Image     string `yaml:"image"`
+			Build     any    `yaml:"build"`
 			DependsOn any    `yaml:"depends_on"`
 			Ports     []any  `yaml:"ports"`
 			Volumes   []any  `yaml:"volumes"`
@@ -295,6 +341,9 @@ func parseComposeFile(path, rel string) ([]model.Entity, []model.Edge) {
 		if svc.Image != "" {
 			attrs["image"] = svc.Image
 		}
+		if bc := parseComposeBuildContext(svc.Build, rel); bc != "" {
+			attrs["build_context"] = bc
+		}
 		if ports := parseComposePorts(svc.Ports); len(ports) > 0 {
 			attrs["ports"] = ports
 		}
@@ -329,6 +378,27 @@ func parseComposeFile(path, rel string) ([]model.Entity, []model.Edge) {
 		}
 	}
 	return out, edges
+}
+
+func parseComposeBuildContext(v any, relComposePath string) string {
+	var raw string
+	switch t := v.(type) {
+	case string:
+		raw = strings.TrimSpace(t)
+	case map[string]any:
+		if ctxStr, ok := t["context"].(string); ok {
+			raw = strings.TrimSpace(ctxStr)
+		}
+	}
+	if raw == "" || strings.HasPrefix(raw, "http://") || strings.HasPrefix(raw, "https://") || strings.HasPrefix(raw, "git@") {
+		return ""
+	}
+	baseDir := filepath.Dir(relComposePath)
+	joined := raw
+	if !filepath.IsAbs(raw) {
+		joined = filepath.Join(baseDir, raw)
+	}
+	return filepath.ToSlash(filepath.Clean(joined))
 }
 
 func parseComposeDependsOn(v any) []string {

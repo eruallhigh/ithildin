@@ -6,8 +6,10 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 
 	"github.com/eruallhigh/ithildin/internal/graph"
+	"github.com/eruallhigh/ithildin/internal/k8simpact"
 	"github.com/eruallhigh/ithildin/internal/planimpact"
 )
 
@@ -24,12 +26,27 @@ var ToolNames = []string{
 	"ithildin_drift",
 	"ithildin_preflight",
 	"ithildin_plan_impact",
+	"ithildin_k8s_impact",
 }
 
 // Server serves JSON-RPC 2.0 MCP requests over line-delimited stdio.
 type Server struct {
 	version string
+	rootDir string
 	loadFn  func() (*graph.MergedGraph, error)
+}
+
+// WithRootDir configures the repository root used to resolve relative paths and normalize SARIF URIs.
+func (s *Server) WithRootDir(dir string) *Server {
+	s.rootDir = dir
+	return s
+}
+
+func (s *Server) resolvePath(p string) string {
+	if p != "" && !filepath.IsAbs(p) && s.rootDir != "" {
+		return filepath.Join(s.rootDir, p)
+	}
+	return p
 }
 
 // NewServer constructs an MCP server backed by a fixed graph snapshot.
@@ -352,20 +369,89 @@ func (s *Server) callTool(name string, args map[string]any) map[string]any {
 	case "ithildin_plan_impact":
 		planPath := strArg("plan_path")
 		planJSON := strArg("plan_json")
-		if planPath == "" && planJSON == "" {
-			return errText("either 'plan_path' or 'plan_json' argument is required")
+		var rawPlans [][]byte
+		firstPath := ""
+		if args != nil {
+			if rawArr, ok := args["plan_paths"].([]any); ok {
+				for _, item := range rawArr {
+					if ps, ok := item.(string); ok && ps != "" {
+						resolved := s.resolvePath(ps)
+						data, err := os.ReadFile(resolved)
+						if err != nil {
+							return errText("failed to read plan_paths entry " + ps + ": " + err.Error())
+						}
+						if firstPath == "" {
+							firstPath = resolved
+						}
+						rawPlans = append(rawPlans, data)
+					}
+				}
+			}
 		}
-		var raw []byte
-		if planJSON != "" {
-			raw = []byte(planJSON)
-		} else {
-			var err error
-			raw, err = os.ReadFile(planPath)
+		if planPath != "" {
+			resolved := s.resolvePath(planPath)
+			data, err := os.ReadFile(resolved)
 			if err != nil {
 				return errText("failed to read plan_path: " + err.Error())
 			}
+			if firstPath == "" {
+				firstPath = resolved
+			}
+			rawPlans = append(rawPlans, data)
 		}
-		rep, err := planimpact.AnalyzeTerraformPlan(g, raw)
+		if planJSON != "" {
+			rawPlans = append(rawPlans, []byte(planJSON))
+		}
+		if len(rawPlans) == 0 {
+			return errText("at least one of 'plan_path', 'plan_paths', or 'plan_json' is required")
+		}
+		rep, err := planimpact.AnalyzeTerraformPlansWithSource(g, rawPlans, s.rootDir, firstPath)
+		if err != nil {
+			return errText(err.Error())
+		}
+		return okJSON(rep)
+
+	case "ithildin_k8s_impact":
+		gitBase := strArg("git_base")
+		baseYAML := strArg("base_yaml")
+		headYAML := strArg("head_yaml")
+		basePath := strArg("base_path")
+		headPath := strArg("head_path")
+		var baseSet, headSet *k8simpact.ManifestSet
+		var err error
+		if gitBase != "" {
+			repoDir := s.rootDir
+			if repoDir == "" {
+				repoDir = "."
+			}
+			subPath := headPath
+			if subPath == "" {
+				subPath = "."
+			}
+			baseSet, err = k8simpact.ParseManifestGitRef(repoDir, gitBase, subPath)
+		} else if baseYAML != "" {
+			baseSet, err = k8simpact.ParseManifestBytes("base.yaml", []byte(baseYAML))
+		} else if basePath != "" {
+			baseSet, err = k8simpact.ParseManifestPath(s.resolvePath(basePath))
+		} else {
+			return errText("one of 'git_base', 'base_yaml', or 'base_path' argument is required")
+		}
+		if err != nil {
+			return errText("failed to parse base manifests: " + err.Error())
+		}
+		if headYAML != "" {
+			headSet, err = k8simpact.ParseManifestBytes("head.yaml", []byte(headYAML))
+		} else if headPath != "" {
+			headSet, err = k8simpact.ParseManifestPath(s.resolvePath(headPath))
+		} else if gitBase != "" {
+			headSet, err = k8simpact.ParseManifestPath(s.resolvePath("."))
+		} else {
+			return errText("either 'head_yaml' or 'head_path' argument is required")
+		}
+		if err != nil {
+			return errText("failed to parse head manifests: " + err.Error())
+		}
+		rep, err := k8simpact.AnalyzeManifestDiffInDir(g, baseSet, headSet, s.rootDir)
 		if err != nil {
 			return errText(err.Error())
 		}
@@ -464,12 +550,27 @@ func toolDefinitions() []toolDef {
 		},
 		{
 			Name:        "ithildin_plan_impact",
-			Description: "Analyze the cross-layer blast radius and guardrails for every destructive or modifying change in a Terraform/OpenTofu JSON plan (`terraform show -json tfplan`).",
+			Description: "Analyze the cross-layer blast radius and guardrails for every destructive or modifying change in one or more Terraform/OpenTofu JSON plans (`terraform show -json tfplan`).",
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"plan_path": map[string]any{"type": "string", "description": "Path to a Terraform/OpenTofu JSON plan file"},
-					"plan_json": map[string]any{"type": "string", "description": "Inline Terraform/OpenTofu JSON plan string"},
+					"plan_path":  map[string]any{"type": "string", "description": "Path to a Terraform/OpenTofu JSON plan file"},
+					"plan_paths": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Multiple Terraform/OpenTofu JSON plan files for multi-state analysis"},
+					"plan_json":  map[string]any{"type": "string", "description": "Inline Terraform/OpenTofu JSON plan string"},
+				},
+			},
+		},
+		{
+			Name:        "ithildin_k8s_impact",
+			Description: "Analyze operational blast radius of a Kubernetes/Helm/Kustomize manifest diff (broken selectors, deleted Secrets/ConfigMaps, port mismatches, scale-to-zero, immutable StatefulSet changes).",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"git_base":  map[string]any{"type": "string", "description": "Git ref to diff working-tree manifests against"},
+					"base_path": map[string]any{"type": "string", "description": "Path to base manifest file or directory"},
+					"head_path": map[string]any{"type": "string", "description": "Path to head manifest file or directory"},
+					"base_yaml": map[string]any{"type": "string", "description": "Inline base multi-document YAML"},
+					"head_yaml": map[string]any{"type": "string", "description": "Inline head multi-document YAML"},
 				},
 			},
 		},

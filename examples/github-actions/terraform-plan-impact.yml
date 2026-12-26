@@ -9,6 +9,7 @@ on:
 permissions:
   contents: read
   pull-requests: write
+  security-events: write
 
 jobs:
   plan-impact:
@@ -16,21 +17,23 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - uses: hashicorp/setup-terraform@v3
-        with:
-          terraform_wrapper: false
-
-      - name: Terraform Init & Plan
-        working-directory: infra
-        run: |
-          terraform init -input=false
-          terraform plan -input=false -out=tfplan
-          terraform show -json tfplan > tfplan.json
+      # Generate your Terraform/OpenTofu plan JSON as usual, e.g.:
+      #   terraform -chdir=infra init -input=false
+      #   terraform -chdir=infra plan -out=tfplan -input=false
+      #   terraform -chdir=infra show -json tfplan > infra/tfplan.json
 
       - name: Analyze Blast Radius & Comment on PR
-        uses: eruallhigh/ithildin@v0.5.0
+        uses: eruallhigh/ithildin@v1
         with:
-          plan-file: infra/tfplan.json
+          plan-file: "infra/tfplan.json" # Or multiple space-separated plans
           dir: .
           fail-on: block
-          comment-on-pr: "true"
+          comment-behavior: quiet-when-safe
+          annotations: "true"
+          sarif-file: "ithildin.sarif"
+
+      - name: Upload SARIF to GitHub Code Scanning
+        if: always() && hashFiles('ithildin.sarif') != ''
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: ithildin.sarif

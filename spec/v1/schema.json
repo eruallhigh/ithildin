@@ -54,6 +54,7 @@
         "status": { "type": "string", "enum": ["healthy", "degraded", "down", "stopped", "unknown"] },
         "criticality": { "type": "string", "enum": ["critical", "high", "medium", "low"] },
         "collector": { "type": "string" },
+        "aliases": { "type": "array", "items": { "type": "string", "pattern": "^[a-z0-9][a-z0-9._:/-]*$" } },
         "tags": { "type": "array", "items": { "type": "string" } },
         "addresses": { "type": "array", "items": { "type": "string" } },
         "attributes": { "type": "object" },

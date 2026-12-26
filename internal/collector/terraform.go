@@ -39,69 +39,155 @@ type tfKindSpec struct {
 
 var tfResourceMap = map[string]tfKindSpec{
 	// Compute / VMs
-	"aws_instance":                    {model.KindCompute, "compute", ""},
-	"aws_eks_node_group":              {model.KindCompute, "compute", model.CriticalityHigh},
-	"aws_autoscaling_group":           {model.KindCompute, "compute", ""},
-	"google_compute_instance":         {model.KindCompute, "compute", ""},
-	"azurerm_linux_virtual_machine":   {model.KindCompute, "compute", ""},
-	"azurerm_windows_virtual_machine": {model.KindCompute, "compute", ""},
-	"digitalocean_droplet":            {model.KindCompute, "compute", ""},
-	"hcloud_server":                   {model.KindCompute, "compute", ""},
-	"proxmox_vm_qemu":                 {model.KindCompute, "compute", ""},
-	"proxmox_virtual_environment_vm":  {model.KindCompute, "compute", ""},
-	"proxmox_lxc":                     {model.KindCompute, "compute", ""},
-	"proxmox_virtual_environment_lxc": {model.KindCompute, "compute", ""},
+	"aws_instance":                                 {model.KindCompute, "compute", ""},
+	"aws_eks_node_group":                           {model.KindCompute, "compute", model.CriticalityHigh},
+	"aws_eks_fargate_profile":                      {model.KindCompute, "compute", ""},
+	"aws_autoscaling_group":                        {model.KindCompute, "compute", ""},
+	"aws_launch_template":                          {model.KindCompute, "compute", ""},
+	"google_compute_instance":                      {model.KindCompute, "compute", ""},
+	"google_compute_instance_group_manager":        {model.KindCompute, "compute", ""},
+	"google_compute_region_instance_group_manager": {model.KindCompute, "compute", ""},
+	"google_container_node_pool":                   {model.KindCompute, "compute", model.CriticalityHigh},
+	"azurerm_linux_virtual_machine":                {model.KindCompute, "compute", ""},
+	"azurerm_windows_virtual_machine":              {model.KindCompute, "compute", ""},
+	"azurerm_linux_virtual_machine_scale_set":      {model.KindCompute, "compute", ""},
+	"azurerm_kubernetes_cluster_node_pool":         {model.KindCompute, "compute", model.CriticalityHigh},
+	"digitalocean_droplet":                         {model.KindCompute, "compute", ""},
+	"hcloud_server":                                {model.KindCompute, "compute", ""},
+	"proxmox_vm_qemu":                              {model.KindCompute, "compute", ""},
+	"proxmox_virtual_environment_vm":               {model.KindCompute, "compute", ""},
+	"proxmox_lxc":                                  {model.KindCompute, "compute", ""},
+	"proxmox_virtual_environment_lxc":              {model.KindCompute, "compute", ""},
 	// Clusters
 	"aws_eks_cluster":                 {model.KindCluster, "platform", model.CriticalityCritical},
+	"aws_ecs_cluster":                 {model.KindCluster, "platform", model.CriticalityHigh},
 	"google_container_cluster":        {model.KindCluster, "platform", model.CriticalityCritical},
 	"azurerm_kubernetes_cluster":      {model.KindCluster, "platform", model.CriticalityCritical},
 	"digitalocean_kubernetes_cluster": {model.KindCluster, "platform", model.CriticalityCritical},
-	// Databases
+	// Databases & Caches
 	"aws_db_instance":                    {model.KindDatabase, "data", model.CriticalityCritical},
 	"aws_rds_cluster":                    {model.KindDatabase, "data", model.CriticalityCritical},
 	"aws_rds_cluster_instance":           {model.KindDatabase, "data", model.CriticalityHigh},
+	"aws_docdb_cluster":                  {model.KindDatabase, "data", model.CriticalityCritical},
+	"aws_docdb_cluster_instance":         {model.KindDatabase, "data", model.CriticalityHigh},
+	"aws_neptune_cluster":                {model.KindDatabase, "data", model.CriticalityCritical},
+	"aws_redshift_cluster":               {model.KindDatabase, "data", model.CriticalityHigh},
+	"aws_opensearch_domain":              {model.KindDatabase, "data", model.CriticalityHigh},
+	"aws_msk_cluster":                    {model.KindDatabase, "data", model.CriticalityHigh},
 	"aws_dynamodb_table":                 {model.KindDatabase, "data", model.CriticalityHigh},
 	"aws_elasticache_cluster":            {model.KindDatabase, "data", model.CriticalityHigh},
 	"aws_elasticache_replication_group":  {model.KindDatabase, "data", model.CriticalityHigh},
 	"google_sql_database_instance":       {model.KindDatabase, "data", model.CriticalityCritical},
+	"google_redis_instance":              {model.KindDatabase, "data", model.CriticalityHigh},
+	"google_spanner_instance":            {model.KindDatabase, "data", model.CriticalityCritical},
+	"google_spanner_database":            {model.KindDatabase, "data", model.CriticalityCritical},
+	"google_bigquery_dataset":            {model.KindDatabase, "data", ""},
 	"azurerm_postgresql_flexible_server": {model.KindDatabase, "data", model.CriticalityCritical},
+	"azurerm_mysql_flexible_server":      {model.KindDatabase, "data", model.CriticalityCritical},
 	"azurerm_mssql_server":               {model.KindDatabase, "data", model.CriticalityCritical},
+	"azurerm_cosmosdb_account":           {model.KindDatabase, "data", model.CriticalityCritical},
+	"azurerm_redis_cache":                {model.KindDatabase, "data", model.CriticalityHigh},
+	"digitalocean_database_cluster":      {model.KindDatabase, "data", model.CriticalityCritical},
 	// Storage
-	"aws_s3_bucket":           {model.KindStorage, "data", ""},
-	"aws_ebs_volume":          {model.KindStorage, "data", ""},
-	"aws_efs_file_system":     {model.KindStorage, "data", model.CriticalityHigh},
-	"google_storage_bucket":   {model.KindStorage, "data", ""},
-	"azurerm_storage_account": {model.KindStorage, "data", ""},
-	// VIP / Load Balancers / Edge
-	"aws_lb":                         {model.KindVIP, "edge", model.CriticalityHigh},
-	"aws_alb":                        {model.KindVIP, "edge", model.CriticalityHigh},
-	"aws_eip":                        {model.KindVIP, "edge", ""},
-	"aws_cloudfront_distribution":    {model.KindVIP, "edge", model.CriticalityHigh},
-	"google_compute_forwarding_rule": {model.KindVIP, "edge", model.CriticalityHigh},
-	"azurerm_lb":                     {model.KindVIP, "edge", model.CriticalityHigh},
-	// Routes / DNS
-	"aws_route53_record":    {model.KindRoute, "edge", ""},
-	"cloudflare_record":     {model.KindRoute, "edge", ""},
-	"cloudflare_dns_record": {model.KindRoute, "edge", ""},
-	"google_dns_record_set": {model.KindRoute, "edge", ""},
+	"aws_s3_bucket":                         {model.KindStorage, "data", ""},
+	"aws_ebs_volume":                        {model.KindStorage, "data", ""},
+	"aws_efs_file_system":                   {model.KindStorage, "data", model.CriticalityHigh},
+	"aws_fsx_lustre_file_system":            {model.KindStorage, "data", model.CriticalityHigh},
+	"google_storage_bucket":                 {model.KindStorage, "data", ""},
+	"google_filestore_instance":             {model.KindStorage, "data", model.CriticalityHigh},
+	"azurerm_storage_account":               {model.KindStorage, "data", ""},
+	"azurerm_storage_share":                 {model.KindStorage, "data", ""},
+	"kubernetes_persistent_volume":          {model.KindStorage, "data", ""},
+	"kubernetes_persistent_volume_v1":       {model.KindStorage, "data", ""},
+	"kubernetes_persistent_volume_claim":    {model.KindStorage, "data", ""},
+	"kubernetes_persistent_volume_claim_v1": {model.KindStorage, "data", ""},
+	// VIP / Load Balancers / Edge / API Gateways
+	"aws_lb":                                {model.KindVIP, "edge", model.CriticalityHigh},
+	"aws_alb":                               {model.KindVIP, "edge", model.CriticalityHigh},
+	"aws_lb_target_group":                   {model.KindVIP, "edge", model.CriticalityHigh},
+	"aws_alb_target_group":                  {model.KindVIP, "edge", model.CriticalityHigh},
+	"aws_lb_listener":                       {model.KindVIP, "edge", model.CriticalityHigh},
+	"aws_alb_listener":                      {model.KindVIP, "edge", model.CriticalityHigh},
+	"aws_api_gateway_rest_api":              {model.KindVIP, "edge", model.CriticalityHigh},
+	"aws_apigatewayv2_api":                  {model.KindVIP, "edge", model.CriticalityHigh},
+	"aws_globalaccelerator_accelerator":     {model.KindVIP, "edge", model.CriticalityHigh},
+	"aws_eip":                               {model.KindVIP, "edge", ""},
+	"aws_cloudfront_distribution":           {model.KindVIP, "edge", model.CriticalityHigh},
+	"google_compute_forwarding_rule":        {model.KindVIP, "edge", model.CriticalityHigh},
+	"google_compute_global_forwarding_rule": {model.KindVIP, "edge", model.CriticalityHigh},
+	"google_compute_backend_service":        {model.KindVIP, "edge", model.CriticalityHigh},
+	"google_compute_region_backend_service": {model.KindVIP, "edge", model.CriticalityHigh},
+	"google_compute_url_map":                {model.KindVIP, "edge", model.CriticalityHigh},
+	"google_compute_target_https_proxy":     {model.KindVIP, "edge", model.CriticalityHigh},
+	"google_compute_target_http_proxy":      {model.KindVIP, "edge", model.CriticalityHigh},
+	"azurerm_lb":                            {model.KindVIP, "edge", model.CriticalityHigh},
+	"azurerm_application_gateway":           {model.KindVIP, "edge", model.CriticalityHigh},
+	"azurerm_cdn_frontdoor_profile":         {model.KindVIP, "edge", model.CriticalityHigh},
+	"azurerm_cdn_frontdoor_endpoint":        {model.KindVIP, "edge", model.CriticalityHigh},
+	"azurerm_public_ip":                     {model.KindVIP, "edge", ""},
+	"digitalocean_loadbalancer":             {model.KindVIP, "edge", model.CriticalityHigh},
+	"hcloud_load_balancer":                  {model.KindVIP, "edge", model.CriticalityHigh},
+	"kubernetes_service":                    {model.KindVIP, "edge", ""},
+	"kubernetes_service_v1":                 {model.KindVIP, "edge", ""},
+	// Routes / DNS / Ingress
+	"aws_route53_record":           {model.KindRoute, "edge", ""},
+	"cloudflare_record":            {model.KindRoute, "edge", ""},
+	"cloudflare_dns_record":        {model.KindRoute, "edge", ""},
+	"google_dns_record_set":        {model.KindRoute, "edge", ""},
+	"azurerm_dns_a_record":         {model.KindRoute, "edge", ""},
+	"azurerm_dns_aaaa_record":      {model.KindRoute, "edge", ""},
+	"azurerm_dns_cname_record":     {model.KindRoute, "edge", ""},
+	"azurerm_private_dns_a_record": {model.KindRoute, "edge", ""},
+	"digitalocean_record":          {model.KindRoute, "edge", ""},
+	"kubernetes_ingress":           {model.KindRoute, "edge", ""},
+	"kubernetes_ingress_v1":        {model.KindRoute, "edge", ""},
 	// Networks
-	"aws_vpc":                 {model.KindNetwork, "edge", ""},
-	"aws_subnet":              {model.KindNetwork, "edge", ""},
-	"google_compute_network":  {model.KindNetwork, "edge", ""},
-	"azurerm_virtual_network": {model.KindNetwork, "edge", ""},
+	"aws_vpc":                   {model.KindNetwork, "edge", ""},
+	"aws_subnet":                {model.KindNetwork, "edge", ""},
+	"aws_internet_gateway":      {model.KindNetwork, "edge", model.CriticalityHigh},
+	"aws_nat_gateway":           {model.KindNetwork, "edge", model.CriticalityHigh},
+	"aws_ec2_transit_gateway":   {model.KindNetwork, "edge", model.CriticalityHigh},
+	"aws_vpn_gateway":           {model.KindNetwork, "edge", ""},
+	"aws_route_table":           {model.KindNetwork, "edge", ""},
+	"aws_network_acl":           {model.KindNetwork, "edge", ""},
+	"google_compute_network":    {model.KindNetwork, "edge", ""},
+	"google_compute_subnetwork": {model.KindNetwork, "edge", ""},
+	"google_compute_router":     {model.KindNetwork, "edge", ""},
+	"google_compute_router_nat": {model.KindNetwork, "edge", model.CriticalityHigh},
+	"azurerm_virtual_network":   {model.KindNetwork, "edge", ""},
+	"azurerm_subnet":            {model.KindNetwork, "edge", ""},
+	"azurerm_nat_gateway":       {model.KindNetwork, "edge", model.CriticalityHigh},
+	"azurerm_route_table":       {model.KindNetwork, "edge", ""},
+	"digitalocean_vpc":          {model.KindNetwork, "edge", ""},
+	"hcloud_network":            {model.KindNetwork, "edge", ""},
 	// Workloads
-	"aws_ecs_service":         {model.KindWorkload, "platform", ""},
-	"aws_lambda_function":     {model.KindWorkload, "platform", ""},
-	"kubernetes_deployment":   {model.KindWorkload, "platform", ""},
-	"kubernetes_stateful_set": {model.KindWorkload, "platform", ""},
-	"kubernetes_daemon_set":   {model.KindWorkload, "platform", ""},
-	"helm_release":            {model.KindWorkload, "platform", ""},
-	"docker_container":        {model.KindWorkload, "platform", ""},
+	"aws_ecs_service":                 {model.KindWorkload, "platform", ""},
+	"aws_lambda_function":             {model.KindWorkload, "platform", ""},
+	"aws_apprunner_service":           {model.KindWorkload, "platform", ""},
+	"google_cloud_run_service":        {model.KindWorkload, "platform", ""},
+	"google_cloud_run_v2_service":     {model.KindWorkload, "platform", ""},
+	"google_cloudfunctions_function":  {model.KindWorkload, "platform", ""},
+	"google_cloudfunctions2_function": {model.KindWorkload, "platform", ""},
+	"azurerm_container_app":           {model.KindWorkload, "platform", ""},
+	"azurerm_linux_web_app":           {model.KindWorkload, "platform", ""},
+	"azurerm_windows_web_app":         {model.KindWorkload, "platform", ""},
+	"azurerm_function_app":            {model.KindWorkload, "platform", ""},
+	"azurerm_linux_function_app":      {model.KindWorkload, "platform", ""},
+	"kubernetes_deployment":           {model.KindWorkload, "platform", ""},
+	"kubernetes_deployment_v1":        {model.KindWorkload, "platform", ""},
+	"kubernetes_stateful_set":         {model.KindWorkload, "platform", ""},
+	"kubernetes_stateful_set_v1":      {model.KindWorkload, "platform", ""},
+	"kubernetes_daemon_set":           {model.KindWorkload, "platform", ""},
+	"kubernetes_daemon_set_v1":        {model.KindWorkload, "platform", ""},
+	"kubernetes_cron_job":             {model.KindWorkload, "platform", ""},
+	"kubernetes_cron_job_v1":          {model.KindWorkload, "platform", ""},
+	"helm_release":                    {model.KindWorkload, "platform", ""},
+	"docker_container":                {model.KindWorkload, "platform", ""},
 }
 
 // Whitelisted non-secret attributes extracted from Terraform resource instances.
 var tfSafeAddrKeys = []string{"private_ip", "public_ip", "endpoint", "dns_name", "address", "fqdn", "ipv4_address", "domain_name"}
-var tfSafeAttrKeys = []string{"id", "arn", "region", "availability_zone", "instance_type", "engine", "engine_version", "multi_az", "storage_type", "cluster_identifier", "vpc_id", "zone_name"}
+var tfSafeAttrKeys = []string{"id", "arn", "region", "availability_zone", "instance_type", "engine", "engine_version", "multi_az", "storage_type", "cluster_identifier", "cluster_name", "vpc_id", "zone_name", "load_balancer_arn", "target_group_arn", "port", "protocol", "deletion_protection", "node_group_name", "file_system_id"}
 
 type tfStateV4 struct {
 	Version   int             `json:"version"`
@@ -230,6 +316,7 @@ func ParseTerraformStateBytes(collectorName string, rawStates [][]byte) (*model.
 	var pendingReplicas [][2]string
 	var pendingClusterMembers [][2]string
 	var pendingDNSRoutes [][2]string
+	var pendingLBLinks [][2]string
 	entitySeen := make(map[string]bool)
 
 	processInstance := func(rkey, fullAddr, module, rtype, rname string, idxKey any, multi bool, attrs map[string]any, deps []string) {
@@ -325,6 +412,11 @@ func ParseTerraformStateBytes(collectorName string, rawStates [][]byte) (*model.
 		if spec.kind == model.KindRoute {
 			for _, dep := range deps {
 				pendingDNSRoutes = append(pendingDNSRoutes, [2]string{entID, dep})
+			}
+		}
+		if rtype == "aws_lb_listener" || rtype == "aws_alb_listener" {
+			if lbARN, ok := attrs["load_balancer_arn"].(string); ok && lbARN != "" {
+				pendingLBLinks = append(pendingLBLinks, [2]string{lbARN, entID})
 			}
 		}
 		for _, dep := range deps {
@@ -426,6 +518,11 @@ func ParseTerraformStateBytes(collectorName string, rawStates [][]byte) (*model.
 	for _, pair := range pendingClusterMembers {
 		if clEntID, ok := clusterIDToEntID[pair[1]]; ok {
 			addEdge(pair[0], clEntID, model.EdgeMemberOf)
+		}
+	}
+	for _, pair := range pendingLBLinks {
+		if lbEntID, ok := tfIDToEntID[pair[0]]; ok {
+			addEdge(lbEntID, pair[1], model.EdgeRoutesTo)
 		}
 	}
 

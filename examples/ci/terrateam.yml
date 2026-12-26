@@ -1,0 +1,8 @@
+version: 1
+workflows:
+  - tag_query: ""
+    plan:
+      - type: init
+      - type: plan
+      - type: run
+        cmd: ["sh", "-c", "terraform show -json $TERRATEAM_PLAN_FILE > /tmp/tfplan.json && ithildin plan-impact /tmp/tfplan.json --format markdown --fail-on block"]

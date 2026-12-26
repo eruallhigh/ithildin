@@ -1,0 +1,26 @@
+apiVersion: v1
+kind: Secret
+metadata:
+  name: db-credentials-v2
+  namespace: prod
+data:
+  DATABASE_URL: ZHVtbXk=
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: worker
+  namespace: prod
+spec:
+  replicas: 2
+  template:
+    metadata:
+      labels:
+        app: worker
+    spec:
+      containers:
+        - name: worker
+          image: ghcr.io/acme/worker:1.1
+          envFrom:
+            - secretRef:
+                name: db-credentials

@@ -765,3 +765,197 @@ func TestActionSemanticsDefaultPolicyAndServiceSeverity(t *testing.T) {
 		t.Fatalf("expected default high-impact policy BLOCK for unguarded CRITICAL delete, got %+v", pfDel)
 	}
 }
+
+func TestAliasesAndCrossCollectorStitching(t *testing.T) {
+	intent := &model.IntentDocument{
+		APIVersion: model.SchemaVersion,
+		Entities: []model.Entity{
+			{
+				ID:      "compute:prod-node-1",
+				Kind:    model.KindCompute,
+				Name:    "prod-node-1",
+				Aliases: []string{"compute:tf:aws_instance/node-1"},
+			},
+			{
+				ID:   "workload:prod/api",
+				Kind: model.KindWorkload,
+				Name: "api",
+			},
+		},
+		Edges: []model.Edge{
+			{From: "workload:prod/api", To: "compute:tf:aws_instance/node-1", Kind: model.EdgeRunsOn},
+		},
+	}
+
+	obs := &model.ObservedState{
+		Fragments: []model.GraphFragment{
+			{
+				Collector: "terraform",
+				Entities: []model.Entity{
+					{
+						ID:         "compute:tf:aws_instance/node-1",
+						Kind:       model.KindCompute,
+						Name:       "node-1",
+						Status:     model.StatusHealthy,
+						Attributes: map[string]any{"id": "i-0abc123"},
+					},
+					{
+						ID:         "compute:tf:aws_instance/node-2",
+						Kind:       model.KindCompute,
+						Name:       "node-2",
+						Status:     model.StatusHealthy,
+						Attributes: map[string]any{"id": "i-0def456"},
+					},
+					{
+						ID:         "storage:tf:aws_efs_file_system/shared",
+						Kind:       model.KindStorage,
+						Name:       "shared-efs",
+						Status:     model.StatusHealthy,
+						Attributes: map[string]any{"id": "fs-12345"},
+					},
+				},
+			},
+			{
+				Collector: "kubernetes",
+				Entities: []model.Entity{
+					{
+						ID:         "compute:ip-10-0-1-22",
+						Kind:       model.KindCompute,
+						Name:       "ip-10-0-1-22",
+						Status:     model.StatusHealthy,
+						Attributes: map[string]any{"cloud_instance_id": "i-0def456"},
+					},
+					{
+						ID:         "storage:k8s/pv-shared",
+						Kind:       model.KindStorage,
+						Name:       "pv-shared",
+						Status:     model.StatusHealthy,
+						Attributes: map[string]any{"filesystem_id": "fs-12345"},
+					},
+				},
+				Edges: []model.Edge{
+					{From: "workload:prod/api", To: "storage:k8s/pv-shared", Kind: model.EdgeMounts},
+				},
+			},
+		},
+	}
+
+	g := Reconcile(intent, obs)
+
+	// Explicit alias merges into canonical compute:prod-node-1 without creating duplicate.
+	if _, ok := g.Entities["compute:tf:aws_instance/node-1"]; ok {
+		t.Fatalf("expected aliased entity to be merged into compute:prod-node-1")
+	}
+	if ent := g.Entities["compute:prod-node-1"]; ent == nil || !ent.Observed {
+		t.Fatalf("expected compute:prod-node-1 to be marked observed via alias")
+	}
+
+	// Automatic cloud_instance_id unification merges node-2 and ip-10-0-1-22 into one entity.
+	_, hasK8s := g.Entities["compute:ip-10-0-1-22"]
+	_, hasTF := g.Entities["compute:tf:aws_instance/node-2"]
+	if hasK8s && hasTF {
+		t.Fatalf("expected K8s node and TF aws_instance with matching cloud_instance_id to unify")
+	}
+
+	// Cross-layer seam: K8s PV mounts -> depends_on -> TF EFS.
+	hasEdge := false
+	for _, e := range g.Edges {
+		if e.From == "storage:k8s/pv-shared" && e.To == "storage:tf:aws_efs_file_system/shared" && e.Kind == model.EdgeDependsOn {
+			hasEdge = true
+		}
+	}
+	if !hasEdge {
+		t.Fatalf("expected automatic K8s PV -> TF EFS depends_on edge, got edges: %+v", g.Edges)
+	}
+
+	// Cross-layer ExternalName -> Cloud RDS database stitching.
+	extObs := &model.ObservedState{
+		Fragments: []model.GraphFragment{
+			{
+				Collector: "terraform",
+				Entities: []model.Entity{{
+					ID:         "database:tf:aws_db_instance/prod",
+					Kind:       model.KindDatabase,
+					Name:       "prod-db",
+					Status:     model.StatusHealthy,
+					Addresses:  []string{"prod-db.abc123.us-east-1.rds.amazonaws.com:5432"},
+					Attributes: map[string]any{"endpoint": "prod-db.abc123.us-east-1.rds.amazonaws.com:5432"},
+				}},
+			},
+			{
+				Collector: "kubernetes",
+				Entities: []model.Entity{{
+					ID:         "vip:k8s-ext:prod/pg",
+					Kind:       model.KindVIP,
+					Name:       "prod/pg",
+					Status:     model.StatusHealthy,
+					Addresses:  []string{"prod-db.abc123.us-east-1.rds.amazonaws.com"},
+					Attributes: map[string]any{"external_name": "prod-db.abc123.us-east-1.rds.amazonaws.com"},
+				}},
+			},
+		},
+	}
+	gExt := Reconcile(&model.IntentDocument{APIVersion: model.SchemaVersion}, extObs)
+	foundExtDB := false
+	for _, e := range gExt.Edges {
+		if e.From == "vip:k8s-ext:prod/pg" && e.To == "database:tf:aws_db_instance/prod" && e.Kind == model.EdgeDependsOn {
+			foundExtDB = true
+		}
+	}
+	if !foundExtDB {
+		t.Fatalf("expected K8s ExternalName -> TF RDS depends_on edge, got %+v", gExt.Edges)
+	}
+}
+
+func TestAliasesEndToEndAcrossQueryImpactAndGuardrails(t *testing.T) {
+	intent := &model.IntentDocument{
+		APIVersion: model.SchemaVersion,
+		Entities: []model.Entity{
+			{
+				ID:          "database:prod-pg",
+				Kind:        model.KindDatabase,
+				Name:        "Prod Postgres",
+				Aliases:     []string{"database:tf:aws_db_instance/main"},
+				Criticality: model.CriticalityCritical,
+			},
+			{
+				ID:   "workload:api",
+				Kind: model.KindWorkload,
+				Name: "API",
+			},
+		},
+		Edges: []model.Edge{
+			{From: "workload:api", To: "database:prod-pg", Kind: model.EdgeDependsOn},
+		},
+		Guardrails: []model.Guardrail{
+			{
+				ID:        "gr:alias-guard",
+				Name:      "Guard via alias",
+				Severity:  "block",
+				AppliesTo: model.GuardrailSelector{EntityIDs: []string{"database:tf:aws_db_instance/main"}},
+				Actions:   []string{"delete"},
+				Message:   "Protected by alias selector",
+			},
+		},
+	}
+	g := Reconcile(intent, nil)
+	if got := g.ResolveID("database:tf:aws_db_instance/main"); got != "database:prod-pg" {
+		t.Fatalf("ResolveID failed: got %q", got)
+	}
+	if _, err := g.GetNeighborhoodDirected("database:tf:aws_db_instance/main", 1, "both"); err != nil {
+		t.Fatalf("GetNeighborhoodDirected via alias failed: %v", err)
+	}
+	if paths, err := g.TracePaths("workload:api", "database:tf:aws_db_instance/main", 4); err != nil || len(paths) == 0 {
+		t.Fatalf("TracePaths via alias failed: err=%v paths=%+v", err, paths)
+	}
+	if res := g.Search(SearchOpts{Query: "aws_db_instance/main"}); len(res) != 1 || res[0].ID != "database:prod-pg" {
+		t.Fatalf("Search via alias failed: %+v", res)
+	}
+	if imp, err := g.AnalyzeImpact("database:tf:aws_db_instance/main", "delete"); err != nil || imp.TargetID != "database:prod-pg" {
+		t.Fatalf("AnalyzeImpact via alias failed: err=%v imp=%+v", err, imp)
+	}
+	pf, err := g.EvaluatePreflight("database:tf:aws_db_instance/main", "delete")
+	if err != nil || pf.Decision != "BLOCK" || len(pf.Guardrails) != 1 || pf.Guardrails[0].GuardrailID != "gr:alias-guard" {
+		t.Fatalf("EvaluatePreflight via alias failed: err=%v pf=%+v", err, pf)
+	}
+}

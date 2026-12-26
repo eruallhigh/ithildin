@@ -1,0 +1,15 @@
+packages:
+  - type: github_release
+    repo_owner: eruallhigh
+    repo_name: ithildin
+    description: Operational blast-radius analysis and guardrails for Terraform, OpenTofu, and Kubernetes PRs
+    asset: ithildin_{{trimV .Version}}_{{.OS}}_{{.Arch}}.{{.Format}}
+    format: tar.gz
+    overrides:
+      - goos: windows
+        format: zip
+    checksum:
+      type: github_release
+      asset: checksums.txt
+      algorithm: sha256
+    version_constraint: "true"

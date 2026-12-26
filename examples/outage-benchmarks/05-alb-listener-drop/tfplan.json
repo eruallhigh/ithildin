@@ -1,0 +1,18 @@
+{
+  "format_version": "1.2",
+  "prior_state": {
+    "values": {
+      "root_module": {
+        "resources": [
+          {"address": "aws_lb_target_group.api", "mode": "managed", "type": "aws_lb_target_group", "name": "api", "values": {"id": "tg-api", "name": "api-tg"}},
+          {"address": "aws_lb_listener.https", "mode": "managed", "type": "aws_lb_listener", "name": "https", "values": {"id": "lst-443"}, "depends_on": ["aws_lb_target_group.api"]},
+          {"address": "aws_lb.edge", "mode": "managed", "type": "aws_lb", "name": "edge", "values": {"id": "alb-edge", "name": "edge-alb"}, "depends_on": ["aws_lb_listener.https"]},
+          {"address": "aws_route53_record.www", "mode": "managed", "type": "aws_route53_record", "name": "www", "values": {"id": "r-www", "fqdn": "www.acme.internal"}, "depends_on": ["aws_lb.edge"]}
+        ]
+      }
+    }
+  },
+  "resource_changes": [
+    {"address": "aws_lb_listener.https", "mode": "managed", "type": "aws_lb_listener", "name": "https", "change": {"actions": ["delete", "create"]}}
+  ]
+}

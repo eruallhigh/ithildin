@@ -1,0 +1,18 @@
+{
+  "format_version": "1.2",
+  "prior_state": {
+    "values": {
+      "root_module": {
+        "resources": [
+          {"address": "aws_security_group.db", "mode": "managed", "type": "aws_security_group", "name": "db", "values": {"id": "sg-01234"}},
+          {"address": "aws_db_instance.prod", "mode": "managed", "type": "aws_db_instance", "name": "prod", "values": {"id": "prod-pg", "identifier": "prod-pg", "endpoint": "prod-pg.internal:5432", "engine": "postgres"}, "depends_on": ["aws_security_group.db"]},
+          {"address": "aws_ecs_service.checkout", "mode": "managed", "type": "aws_ecs_service", "name": "checkout", "values": {"id": "svc-checkout", "name": "checkout-api"}, "depends_on": ["aws_db_instance.prod"]},
+          {"address": "aws_route53_record.api", "mode": "managed", "type": "aws_route53_record", "name": "api", "values": {"id": "r-api", "fqdn": "api.acme.internal"}, "depends_on": ["aws_ecs_service.checkout"]}
+        ]
+      }
+    }
+  },
+  "resource_changes": [
+    {"address": "aws_security_group.db", "mode": "managed", "type": "aws_security_group", "name": "db", "change": {"actions": ["delete", "create"]}}
+  ]
+}

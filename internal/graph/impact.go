@@ -13,6 +13,7 @@ import (
 // (member_of), HA replication peers (replicates_to), multi-backend routing (routes_to), and
 // hard vs soft dependencies (depends_on/mounts).
 func (g *MergedGraph) AnalyzeImpact(targetID, action string) (*model.ImpactReport, error) {
+	targetID = g.ResolveID(targetID)
 	target, ok := g.Entities[targetID]
 	if !ok {
 		return nil, fmt.Errorf("entity %q not found", targetID)
@@ -45,7 +46,7 @@ func (g *MergedGraph) AnalyzeImpact(targetID, action string) (*model.ImpactRepor
 		}
 	}
 
-	apply := func(id string, sev model.ImpactSeverity, reason string, depth int) {
+	apply := func(id, causeID string, sev model.ImpactSeverity, reason string, depth int) {
 		if id == targetID {
 			return
 		}
@@ -70,6 +71,7 @@ func (g *MergedGraph) AnalyzeImpact(targetID, action string) (*model.ImpactRepor
 					Severity:    model.ImpactOutage,
 					Reason:      reason,
 					Depth:       depth,
+					CauseID:     causeID,
 				}
 				enqueue(id)
 			}
@@ -87,6 +89,7 @@ func (g *MergedGraph) AnalyzeImpact(targetID, action string) (*model.ImpactRepor
 					Severity:    model.ImpactDegraded,
 					Reason:      reason,
 					Depth:       depth,
+					CauseID:     causeID,
 				}
 				enqueue(id)
 			}
@@ -126,9 +129,11 @@ func (g *MergedGraph) AnalyzeImpact(targetID, action string) (*model.ImpactRepor
 			surviving = 0
 		}
 		minD := -1
+		causeMember := failedMembers[0]
 		for _, l := range failedMembers {
 			if d, ok := depthOf[l]; ok && (minD == -1 || d+1 < minD) {
 				minD = d + 1
+				causeMember = l
 			}
 		}
 		if minD < 1 {
@@ -150,7 +155,7 @@ func (g *MergedGraph) AnalyzeImpact(targetID, action string) (*model.ImpactRepor
 				Status:     model.ImpactOutage,
 				LostMember: lostLabel,
 			}
-			apply(clusterID, model.ImpactOutage, fmt.Sprintf("quorum lost (%d/%d surviving, need %d)", surviving, total, ent.Quorum.Required), minD)
+			apply(clusterID, causeMember, model.ImpactOutage, fmt.Sprintf("quorum lost (%d/%d surviving, need %d)", surviving, total, ent.Quorum.Required), minD)
 		} else if surviving < total {
 			quorumMap[clusterID] = model.QuorumEffect{
 				ClusterID:  ent.ID,
@@ -161,7 +166,7 @@ func (g *MergedGraph) AnalyzeImpact(targetID, action string) (*model.ImpactRepor
 				Status:     model.ImpactDegraded,
 				LostMember: lostLabel,
 			}
-			apply(clusterID, model.ImpactDegraded, fmt.Sprintf("quorum margin reduced (%d/%d surviving, need %d)", surviving, total, ent.Quorum.Required), minD)
+			apply(clusterID, causeMember, model.ImpactDegraded, fmt.Sprintf("quorum margin reduced (%d/%d surviving, need %d)", surviving, total, ent.Quorum.Required), minD)
 		}
 	}
 
@@ -191,9 +196,9 @@ func (g *MergedGraph) AnalyzeImpact(targetID, action string) (*model.ImpactRepor
 		if unavailable == len(runTargets) {
 			d := depthOf[deadTargets[0]] + 1
 			if isDrain && g.canRescheduleOnDrain(wlID, deadTargets, failed) {
-				apply(wlID, model.ImpactDegraded, fmt.Sprintf("reschedulable during drain of %s (brief disruption)", deadTargets[0]), d)
+				apply(wlID, deadTargets[0], model.ImpactDegraded, fmt.Sprintf("reschedulable during drain of %s (brief disruption)", deadTargets[0]), d)
 			} else {
-				apply(wlID, model.ImpactOutage, fmt.Sprintf("all runtime target(s) down (%s)", deadTargets[0]), d)
+				apply(wlID, deadTargets[0], model.ImpactOutage, fmt.Sprintf("all runtime target(s) down (%s)", deadTargets[0]), d)
 			}
 		} else {
 			src := ""
@@ -203,7 +208,7 @@ func (g *MergedGraph) AnalyzeImpact(targetID, action string) (*model.ImpactRepor
 				src = degradedTargets[0]
 			}
 			d := depthOf[src] + 1
-			apply(wlID, model.ImpactDegraded, fmt.Sprintf("reduced runtime placement (%d/%d targets healthy)", len(runTargets)-unavailable, len(runTargets)), d)
+			apply(wlID, src, model.ImpactDegraded, fmt.Sprintf("reduced runtime placement (%d/%d targets healthy)", len(runTargets)-unavailable, len(runTargets)), d)
 		}
 	}
 
@@ -291,7 +296,11 @@ func (g *MergedGraph) AnalyzeImpact(targetID, action string) (*model.ImpactRepor
 			d := depthOf[grp.firstSrc] + 1
 			totalDead := grp.hardDead + grp.softDead + grp.preDownHard + grp.preDownSoft
 			if totalDead == grp.total && (grp.hardDead+grp.preDownHard) > 0 {
-				apply(srcID, model.ImpactOutage, fmt.Sprintf("all %s routing target(s) failed (%s)", k, grp.firstDead), d)
+				cause := grp.firstDead
+				if cause == "" {
+					cause = grp.firstSrc
+				}
+				apply(srcID, cause, model.ImpactOutage, fmt.Sprintf("all %s routing target(s) failed (%s)", k, grp.firstDead), d)
 				return
 			}
 			if degGrp == nil {
@@ -301,7 +310,7 @@ func (g *MergedGraph) AnalyzeImpact(targetID, action string) (*model.ImpactRepor
 		}
 		if degGrp != nil {
 			d := depthOf[degGrp.firstSrc] + 1
-			apply(srcID, model.ImpactDegraded, fmt.Sprintf("reduced %s routing targets (%d/%d healthy)", degKey, degGrp.healthy, degGrp.total), d)
+			apply(srcID, degGrp.firstSrc, model.ImpactDegraded, fmt.Sprintf("reduced %s routing targets (%d/%d healthy)", degKey, degGrp.healthy, degGrp.total), d)
 		}
 	}
 
@@ -315,14 +324,14 @@ func (g *MergedGraph) AnalyzeImpact(targetID, action string) (*model.ImpactRepor
 		d := depthOf[e.To] + 1
 		if failed[e.To] {
 			if peer, hasPeer := g.survivingReplicationPeer(e.To, failed); hasPeer {
-				apply(e.From, model.ImpactDegraded, fmt.Sprintf("%s %s failed; failover peer %s available", e.Kind, e.To, peer), d)
+				apply(e.From, e.To, model.ImpactDegraded, fmt.Sprintf("%s %s failed; failover peer %s available", e.Kind, e.To, peer), d)
 			} else if e.EffectiveCriticality() == model.EdgeCriticalitySoft {
-				apply(e.From, model.ImpactDegraded, fmt.Sprintf("soft %s on failed %s", e.Kind, e.To), d)
+				apply(e.From, e.To, model.ImpactDegraded, fmt.Sprintf("soft %s on failed %s", e.Kind, e.To), d)
 			} else {
-				apply(e.From, model.ImpactOutage, fmt.Sprintf("hard %s on failed %s", e.Kind, e.To), d)
+				apply(e.From, e.To, model.ImpactOutage, fmt.Sprintf("hard %s on failed %s", e.Kind, e.To), d)
 			}
 		} else {
-			apply(e.From, model.ImpactDegraded, fmt.Sprintf("%s on degraded %s", e.Kind, e.To), d)
+			apply(e.From, e.To, model.ImpactDegraded, fmt.Sprintf("%s on degraded %s", e.Kind, e.To), d)
 		}
 	}
 
@@ -339,9 +348,9 @@ func (g *MergedGraph) AnalyzeImpact(targetID, action string) (*model.ImpactRepor
 				}
 				d := depthOf[u] + 1
 				if uFailed {
-					apply(e.To, model.ImpactOutage, fmt.Sprintf("hosted on failed %s", u), d)
+					apply(e.To, u, model.ImpactOutage, fmt.Sprintf("hosted on failed %s", u), d)
 				} else {
-					apply(e.To, model.ImpactDegraded, fmt.Sprintf("hosted on degraded %s", u), d)
+					apply(e.To, u, model.ImpactDegraded, fmt.Sprintf("hosted on degraded %s", u), d)
 				}
 			case model.EdgeMemberOf:
 				if uFailed && isVotingMemberEdge(e) {

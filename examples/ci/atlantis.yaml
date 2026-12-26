@@ -1,0 +1,10 @@
+version: 3
+workflows:
+  ithildin-guarded:
+    plan:
+      steps:
+        - init
+        - plan
+        - run: |
+            terraform show -json "$PLANFILE" > /tmp/tfplan.json
+            ithildin plan-impact /tmp/tfplan.json --format markdown --fail-on block

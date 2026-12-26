@@ -106,3 +106,31 @@ func TestValidateIntentWithObservedAllowsObservedEdgeTarget(t *testing.T) {
 		t.Fatalf("expected intent edge to observed entity to validate, got: %v", errs)
 	}
 }
+
+func TestValidateIntent_Aliases(t *testing.T) {
+	valid := &IntentDocument{
+		APIVersion: SchemaVersion,
+		Entities: []Entity{
+			{ID: "compute:node-1", Kind: KindCompute, Name: "node-1", Aliases: []string{"compute:tf:aws_instance/node-1"}},
+			{ID: "wl:api", Kind: KindWorkload, Name: "api"},
+		},
+		Edges: []Edge{
+			{From: "wl:api", To: "compute:tf:aws_instance/node-1", Kind: EdgeRunsOn},
+		},
+	}
+	if errs := ValidateIntent(valid); len(errs) != 0 {
+		t.Fatalf("expected valid aliases, got: %v", errs)
+	}
+
+	invalid := &IntentDocument{
+		APIVersion: SchemaVersion,
+		Entities: []Entity{
+			{ID: "compute:a", Kind: KindCompute, Name: "a", Aliases: []string{"compute:dup", "compute:b"}},
+			{ID: "compute:b", Kind: KindCompute, Name: "b", Aliases: []string{"compute:dup"}},
+		},
+	}
+	errs := ValidateIntent(invalid)
+	if len(errs) < 2 {
+		t.Fatalf("expected duplicate/colliding alias errors, got: %v", errs)
+	}
+}
