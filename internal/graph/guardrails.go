@@ -11,6 +11,7 @@ import (
 
 // EvaluatePreflight evaluates all guardrails matching (targetID, action) against the merged graph.
 func (g *MergedGraph) EvaluatePreflight(targetID, action string) (*model.PreflightReport, error) {
+	targetID = g.ResolveID(targetID)
 	target, ok := g.Entities[targetID]
 	if !ok {
 		return nil, fmt.Errorf("entity %q not found", targetID)
@@ -212,8 +213,9 @@ func (g *MergedGraph) evaluateGuardrailsWithImpact(target *model.Entity, action 
 func (g *MergedGraph) evaluateCheck(chk model.PreflightCheck, target *model.Entity, impact *model.ImpactReport, failedSet map[string]bool) model.CheckResult {
 	switch chk.Type {
 	case "cluster_quorum_survives":
+		chkTarget := g.ResolveID(chk.Target)
 		for _, q := range impact.QuorumEffects {
-			if chk.Target != "" && q.ClusterID != chk.Target {
+			if chkTarget != "" && q.ClusterID != chkTarget {
 				continue
 			}
 			if q.Status == model.ImpactOutage {
@@ -235,7 +237,7 @@ func (g *MergedGraph) evaluateCheck(chk model.PreflightCheck, target *model.Enti
 	case "peer_healthy":
 		peerTarget := target.ID
 		if chk.Target != "" {
-			peerTarget = chk.Target
+			peerTarget = g.ResolveID(chk.Target)
 		}
 		if peer, ok := g.survivingReplicationPeer(peerTarget, failedSet); ok {
 			return model.CheckResult{
@@ -253,9 +255,10 @@ func (g *MergedGraph) evaluateCheck(chk model.PreflightCheck, target *model.Enti
 		}
 
 	case "no_active_drift":
+		chkTarget := g.ResolveID(chk.Target)
 		var relevant []model.DriftFinding
 		for _, d := range g.Drift {
-			if d.EntityID == target.ID || (chk.Target != "" && d.EntityID == chk.Target) {
+			if d.EntityID == target.ID || (chkTarget != "" && d.EntityID == chkTarget) {
 				if d.Kind == model.DriftDegraded || d.Kind == model.DriftMissing {
 					relevant = append(relevant, d)
 				}
@@ -352,6 +355,11 @@ func guardrailMatchesEntity(gr model.Guardrail, ent *model.Entity) bool {
 	for _, id := range sel.EntityIDs {
 		if id == ent.ID {
 			return true
+		}
+		for _, alias := range ent.Aliases {
+			if id == alias {
+				return true
+			}
 		}
 	}
 	for _, k := range sel.Kinds {

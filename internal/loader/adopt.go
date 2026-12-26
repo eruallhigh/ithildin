@@ -38,6 +38,7 @@ func AdoptObserved(metaDir string, intent *model.IntentDocument, obs *model.Obse
 	}
 
 	declaredEnts := make(map[string]bool)
+	aliasToCanonical := make(map[string]string)
 	type edgeKey struct {
 		from string
 		to   string
@@ -47,9 +48,23 @@ func AdoptObserved(metaDir string, intent *model.IntentDocument, obs *model.Obse
 	if intent != nil {
 		for _, e := range intent.Entities {
 			declaredEnts[e.ID] = true
+			for _, a := range e.Aliases {
+				if a != "" {
+					aliasToCanonical[a] = e.ID
+					declaredEnts[a] = true
+				}
+			}
 		}
 		for _, edge := range intent.Edges {
-			declaredEdges[edgeKey{edge.From, edge.To, edge.Kind}] = true
+			from := edge.From
+			if c, ok := aliasToCanonical[from]; ok {
+				from = c
+			}
+			to := edge.To
+			if c, ok := aliasToCanonical[to]; ok {
+				to = c
+			}
+			declaredEdges[edgeKey{from, to, edge.Kind}] = true
 		}
 	}
 
@@ -151,17 +166,25 @@ func AdoptObserved(metaDir string, intent *model.IntentDocument, obs *model.Obse
 	var edges []model.Edge
 	for _, frag := range obs.Fragments {
 		for _, edge := range frag.Edges {
-			k := edgeKey{edge.From, edge.To, edge.Kind}
+			from := edge.From
+			if c, ok := aliasToCanonical[from]; ok {
+				from = c
+			}
+			to := edge.To
+			if c, ok := aliasToCanonical[to]; ok {
+				to = c
+			}
+			k := edgeKey{from, to, edge.Kind}
 			if declaredEdges[k] || seenEdges[k] {
 				continue
 			}
-			if !allKnown[edge.From] || !allKnown[edge.To] {
+			if !allKnown[from] || !allKnown[to] {
 				continue
 			}
 			seenEdges[k] = true
 			edges = append(edges, model.Edge{
-				From:        edge.From,
-				To:          edge.To,
+				From:        from,
+				To:          to,
 				Kind:        edge.Kind,
 				Criticality: edge.Criticality,
 				Label:       edge.Label,

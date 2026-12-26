@@ -75,7 +75,8 @@ func (c *KubernetesCollector) Collect(ctx context.Context, target map[string]any
 				Labels map[string]string `json:"labels"`
 			} `json:"metadata"`
 			Spec struct {
-				Taints []struct {
+				ProviderID string `json:"providerID"`
+				Taints     []struct {
 					Key    string `json:"key"`
 					Value  string `json:"value"`
 					Effect string `json:"effect"`
@@ -139,6 +140,12 @@ func (c *KubernetesCollector) Collect(ctx context.Context, target map[string]any
 			"os":              n.Status.NodeInfo.OSImage,
 			"cpu":             n.Status.Capacity["cpu"],
 			"memory":          n.Status.Capacity["memory"],
+		}
+		if pid := strings.TrimSpace(n.Spec.ProviderID); pid != "" {
+			attrs["provider_id"] = pid
+			if cid := extractCloudInstanceID(pid); cid != "" {
+				attrs["cloud_instance_id"] = cid
+			}
 		}
 		if len(n.Spec.Taints) > 0 {
 			var ts []string
@@ -487,6 +494,7 @@ func (c *KubernetesCollector) Collect(ctx context.Context, target map[string]any
 					} `json:"claimRef"`
 					CSI *struct {
 						Driver           string            `json:"driver"`
+						VolumeHandle     string            `json:"volumeHandle"`
 						VolumeAttributes map[string]string `json:"volumeAttributes"`
 					} `json:"csi"`
 					MountOptions []string `json:"mountOptions"`
@@ -512,6 +520,12 @@ func (c *KubernetesCollector) Collect(ctx context.Context, target map[string]any
 				}
 				if pv.Spec.CSI != nil {
 					attrs["driver"] = pv.Spec.CSI.Driver
+					if vh := strings.TrimSpace(pv.Spec.CSI.VolumeHandle); vh != "" {
+						attrs["volume_handle"] = vh
+						if fsID := extractFilesystemID(vh); fsID != "" {
+							attrs["filesystem_id"] = fsID
+						}
+					}
 					if src := pv.Spec.CSI.VolumeAttributes["source"]; src != "" {
 						attrs["source"] = src
 					}
@@ -584,8 +598,10 @@ func (c *KubernetesCollector) Collect(ctx context.Context, target map[string]any
 		}
 	}
 
-	// 7. Services -> Workloads selector map, then Ingress & Gateway API HTTPRoute auto-wiring.
+	// 7. Services -> Workloads selector map, LoadBalancer VIPs, ExternalName bridges, then Ingress & Gateway API HTTPRoute auto-wiring.
 	svcToWorkloads := make(map[string][]string)
+	svcToVIP := make(map[string]string)
+	svcToExternalName := make(map[string]string)
 	if svcRaw, err := c.kubectlJSON(ctx, base, "services", "-A"); err == nil {
 		var svcList struct {
 			Items []struct {
@@ -594,35 +610,94 @@ func (c *KubernetesCollector) Collect(ctx context.Context, target map[string]any
 					Namespace string `json:"namespace"`
 				} `json:"metadata"`
 				Spec struct {
-					Selector map[string]string `json:"selector"`
+					Type         string            `json:"type"`
+					ExternalName string            `json:"externalName"`
+					Selector     map[string]string `json:"selector"`
 				} `json:"spec"`
+				Status struct {
+					LoadBalancer struct {
+						Ingress []struct {
+							IP       string `json:"ip"`
+							Hostname string `json:"hostname"`
+						} `json:"ingress"`
+					} `json:"loadBalancer"`
+				} `json:"status"`
 			} `json:"items"`
 		}
 		if err := json.Unmarshal(svcRaw, &svcList); err == nil {
 			for _, svc := range svcList.Items {
 				ns := svc.Metadata.Namespace
-				if !inScope(ns) || len(svc.Spec.Selector) == 0 {
+				if !inScope(ns) {
 					continue
 				}
-				var matched []string
-				for wlID, labels := range workloadLabels {
-					if workloadNS[wlID] != ns {
-						continue
+				svcKey := ns + "/" + svc.Metadata.Name
+				if svc.Spec.Type == "ExternalName" && strings.TrimSpace(svc.Spec.ExternalName) != "" {
+					extHost := strings.TrimSpace(strings.ToLower(svc.Spec.ExternalName))
+					svcToExternalName[svcKey] = extHost
+					extID := fmt.Sprintf("vip:k8s-ext:%s/%s", sanitizeID(ns), sanitizeID(svc.Metadata.Name))
+					frag.Entities = append(frag.Entities, model.Entity{
+						ID:        extID,
+						Kind:      model.KindVIP,
+						Name:      svcKey,
+						Layer:     "edge",
+						Status:    model.StatusHealthy,
+						Addresses: []string{extHost},
+						Attributes: map[string]any{
+							"source":        "k8s-external-name",
+							"namespace":     ns,
+							"service":       svc.Metadata.Name,
+							"external_name": extHost,
+						},
+					})
+				}
+				if len(svc.Spec.Selector) > 0 {
+					var matched []string
+					for wlID, labels := range workloadLabels {
+						if workloadNS[wlID] != ns {
+							continue
+						}
+						if selectorMatches(svc.Spec.Selector, labels) {
+							matched = append(matched, wlID)
+						}
 					}
-					if selectorMatches(svc.Spec.Selector, labels) {
-						matched = append(matched, wlID)
+					sort.Strings(matched)
+					if len(matched) > 0 {
+						svcToWorkloads[svcKey] = matched
 					}
 				}
-				sort.Strings(matched)
-				if len(matched) > 0 {
-					svcToWorkloads[ns+"/"+svc.Metadata.Name] = matched
+				if svc.Spec.Type == "LoadBalancer" && len(svc.Status.LoadBalancer.Ingress) > 0 {
+					var lbAddrs []string
+					for _, ing := range svc.Status.LoadBalancer.Ingress {
+						if h := strings.TrimSpace(strings.ToLower(ing.Hostname)); h != "" {
+							lbAddrs = append(lbAddrs, h)
+						}
+						if ip := strings.TrimSpace(ing.IP); ip != "" {
+							lbAddrs = append(lbAddrs, ip)
+						}
+					}
+					if len(lbAddrs) > 0 {
+						lbVIPID := fmt.Sprintf("vip:k8s-lb:%s/%s", sanitizeID(ns), sanitizeID(svc.Metadata.Name))
+						svcToVIP[svcKey] = lbVIPID
+						frag.Entities = append(frag.Entities, model.Entity{
+							ID:         lbVIPID,
+							Kind:       model.KindVIP,
+							Name:       svcKey,
+							Layer:      "edge",
+							Status:     model.StatusHealthy,
+							Addresses:  lbAddrs,
+							Attributes: map[string]any{"source": "k8s-service-lb", "namespace": ns, "service": svc.Metadata.Name},
+						})
+						for _, wlID := range svcToWorkloads[svcKey] {
+							frag.Edges = append(frag.Edges, model.Edge{From: lbVIPID, To: wlID, Kind: model.EdgeRoutesTo})
+						}
+					}
 				}
 			}
 		}
 	}
 
 	routeSeen := make(map[string]bool)
-	addRoute := func(host, sourceKind string, backendWlIDs []string) {
+	addRoute := func(host, sourceKind, lbHost string, backendWlIDs []string, backendVIPIDs []string) {
 		host = strings.TrimSpace(strings.ToLower(host))
 		if host == "" || strings.HasPrefix(host, "*") {
 			return
@@ -630,6 +705,10 @@ func (c *KubernetesCollector) Collect(ctx context.Context, target map[string]any
 		routeID := "route:" + sanitizeID(host)
 		if !routeSeen[routeID] {
 			routeSeen[routeID] = true
+			rAttrs := map[string]any{"source": sourceKind}
+			if lbHost != "" {
+				rAttrs["lb_hostname"] = lbHost
+			}
 			frag.Entities = append(frag.Entities, model.Entity{
 				ID:         routeID,
 				Kind:       model.KindRoute,
@@ -637,11 +716,14 @@ func (c *KubernetesCollector) Collect(ctx context.Context, target map[string]any
 				Layer:      "edge",
 				Status:     model.StatusHealthy,
 				Addresses:  []string{"https://" + host},
-				Attributes: map[string]any{"source": sourceKind},
+				Attributes: rAttrs,
 			})
 			if vipEmitted {
 				frag.Edges = append(frag.Edges, model.Edge{From: routeID, To: vipID, Kind: model.EdgeRoutesTo})
 			}
+		}
+		for _, vID := range backendVIPIDs {
+			frag.Edges = append(frag.Edges, model.Edge{From: routeID, To: vID, Kind: model.EdgeRoutesTo})
 		}
 		for _, wlID := range backendWlIDs {
 			frag.Edges = append(frag.Edges, model.Edge{From: routeID, To: wlID, Kind: model.EdgeRoutesTo})
@@ -670,6 +752,14 @@ func (c *KubernetesCollector) Collect(ctx context.Context, target map[string]any
 						} `json:"http"`
 					} `json:"rules"`
 				} `json:"spec"`
+				Status struct {
+					LoadBalancer struct {
+						Ingress []struct {
+							IP       string `json:"ip"`
+							Hostname string `json:"hostname"`
+						} `json:"ingress"`
+					} `json:"loadBalancer"`
+				} `json:"status"`
 			} `json:"items"`
 		}
 		if err := json.Unmarshal(ingRaw, &ingList); err == nil {
@@ -678,19 +768,35 @@ func (c *KubernetesCollector) Collect(ctx context.Context, target map[string]any
 				if !inScope(ns) {
 					continue
 				}
+				lbHost := ""
+				for _, lb := range ing.Status.LoadBalancer.Ingress {
+					if h := strings.TrimSpace(strings.ToLower(lb.Hostname)); h != "" {
+						lbHost = h
+						break
+					}
+					if ip := strings.TrimSpace(lb.IP); ip != "" {
+						lbHost = ip
+						break
+					}
+				}
 				for _, rule := range ing.Spec.Rules {
 					if rule.Host == "" {
 						continue
 					}
 					var backends []string
+					var backendVIPs []string
 					if rule.HTTP != nil {
 						for _, p := range rule.HTTP.Paths {
 							if p.Backend.Service != nil && p.Backend.Service.Name != "" {
-								backends = append(backends, svcToWorkloads[ns+"/"+p.Backend.Service.Name]...)
+								svcKey := ns + "/" + p.Backend.Service.Name
+								backends = append(backends, svcToWorkloads[svcKey]...)
+								if vID, ok := svcToVIP[svcKey]; ok {
+									backendVIPs = append(backendVIPs, vID)
+								}
 							}
 						}
 					}
-					addRoute(rule.Host, "k8s-ingress", backends)
+					addRoute(rule.Host, "k8s-ingress", lbHost, backends, backendVIPs)
 				}
 			}
 		}
@@ -722,6 +828,7 @@ func (c *KubernetesCollector) Collect(ctx context.Context, target map[string]any
 					continue
 				}
 				var backends []string
+				var backendVIPs []string
 				for _, r := range hr.Spec.Rules {
 					for _, ref := range r.BackendRefs {
 						refNS := ref.Namespace
@@ -729,16 +836,23 @@ func (c *KubernetesCollector) Collect(ctx context.Context, target map[string]any
 							refNS = ns
 						}
 						if ref.Name != "" {
-							backends = append(backends, svcToWorkloads[refNS+"/"+ref.Name]...)
+							svcKey := refNS + "/" + ref.Name
+							backends = append(backends, svcToWorkloads[svcKey]...)
+							if vID, ok := svcToVIP[svcKey]; ok {
+								backendVIPs = append(backendVIPs, vID)
+							}
 						}
 					}
 				}
 				for _, host := range hr.Spec.Hostnames {
-					addRoute(host, "gateway-httproute", backends)
+					addRoute(host, "gateway-httproute", "", backends, backendVIPs)
 				}
 			}
 		}
 	}
+
+	// Individual vip:k8s-ext:<ns>/<svc> entities are already emitted above for ExternalName services.
+	_ = svcToExternalName
 
 	// Deduplicate and sort edges deterministically.
 	type edgeKey struct {
@@ -780,4 +894,23 @@ func selectorMatches(selector, labels map[string]string) bool {
 		}
 	}
 	return true
+}
+
+func extractCloudInstanceID(providerID string) string {
+	idx := strings.LastIndex(providerID, "/")
+	if idx < 0 || idx+1 >= len(providerID) {
+		return strings.TrimSpace(providerID)
+	}
+	return strings.TrimSpace(providerID[idx+1:])
+}
+
+func extractFilesystemID(volumeHandle string) string {
+	vh := strings.TrimSpace(volumeHandle)
+	if vh == "" {
+		return ""
+	}
+	if i := strings.IndexAny(vh, ":/"); i > 0 {
+		return vh[:i]
+	}
+	return vh
 }

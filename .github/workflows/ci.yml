@@ -50,3 +50,32 @@ jobs:
           ./bin/ithildin --dir testdata/synthetic export likec4 -o /tmp/smoke.c4
           ./bin/ithildin --dir testdata/synthetic export html -o /tmp/smoke.html
           ./bin/ithildin --dir testdata/synthetic export markdown -o /tmp/smoke.md
+          ./bin/ithildin plan-impact examples/outage-benchmarks/01-destroy-first-sg/tfplan.json --format sarif --fail-on none > /tmp/smoke.sarif
+          ./bin/ithildin k8s-impact examples/outage-benchmarks/08-k8s-broken-service-selector/base.yaml examples/outage-benchmarks/08-k8s-broken-service-selector/head.yaml --format markdown --fail-on none > /tmp/smoke-k8s.md
+
+      - name: Self-test composite GitHub Action (Terraform plan-impact + SARIF)
+        id: self_tf
+        uses: ./
+        with:
+          version: source
+          plan-file: examples/outage-benchmarks/01-destroy-first-sg/tfplan.json
+          fail-on: none
+          comment-on-pr: "false"
+          sarif-file: /tmp/action-tf.sarif
+
+      - name: Self-test composite GitHub Action (Kubernetes k8s-impact)
+        id: self_k8s
+        uses: ./
+        with:
+          version: source
+          k8s-base: examples/outage-benchmarks/08-k8s-broken-service-selector/base.yaml
+          k8s-head: examples/outage-benchmarks/08-k8s-broken-service-selector/head.yaml
+          fail-on: none
+          comment-on-pr: "false"
+
+      - name: Verify composite Action outputs
+        run: |
+          test "${{ steps.self_tf.outputs.decision }}" = "BLOCK"
+          test "${{ steps.self_tf.outputs.severity }}" = "CRITICAL"
+          test -s /tmp/action-tf.sarif
+          test "${{ steps.self_k8s.outputs.decision }}" = "BLOCK"

@@ -180,6 +180,7 @@ func (g *MergedGraph) GetNeighborhood(id string, depth int) (*NeighborhoodView, 
 // GetNeighborhoodDirected returns an entity and neighbors filtered by direction:
 // "both" (default), "out" (downstream dependencies plus parent hosts containment), or "in" (upstream consumers).
 func (g *MergedGraph) GetNeighborhoodDirected(id string, depth int, direction string) (*NeighborhoodView, error) {
+	id = g.ResolveID(id)
 	ent, ok := g.Entities[id]
 	if !ok {
 		return nil, fmt.Errorf("entity %q not found", id)
@@ -290,6 +291,8 @@ func (g *MergedGraph) GetNeighborhoodDirected(id string, depth int, direction st
 
 // TracePaths finds up to maxPaths shortest cross-layer paths (undirected traversal) between two entities.
 func (g *MergedGraph) TracePaths(fromID, toID string, maxDepth int) ([][]TraceStep, error) {
+	fromID = g.ResolveID(fromID)
+	toID = g.ResolveID(toID)
 	if _, ok := g.Entities[fromID]; !ok {
 		return nil, fmt.Errorf("source entity %q not found", fromID)
 	}
@@ -390,6 +393,11 @@ func matchesQuery(e *model.Entity, lowerQuery string) bool {
 	}
 	for _, a := range e.Addresses {
 		if strings.Contains(strings.ToLower(a), lowerQuery) {
+			return true
+		}
+	}
+	for _, al := range e.Aliases {
+		if strings.Contains(strings.ToLower(al), lowerQuery) {
 			return true
 		}
 	}

@@ -1,17 +1,34 @@
-name: "ithildin Plan Impact"
-description: "Analyze Terraform/OpenTofu plan blast radius, guardrails, and runbooks, and post a sticky PR comment."
+name: "ithildin Blast Radius"
+description: "Analyze Terraform/OpenTofu plans and Kubernetes/GitOps manifest diffs for downstream outages, guardrails, and PR comments."
 branding:
   icon: "shield"
   color: "blue"
 
 inputs:
   plan-file:
-    description: "Path to the Terraform/OpenTofu JSON plan file (`terraform show -json tfplan`)."
-    required: true
+    description: "One or more space-separated Terraform/OpenTofu JSON plan files (`terraform show -json tfplan`)."
+    required: false
+    default: ""
+  k8s-base:
+    description: "Path to base Kubernetes manifests (file or directory)."
+    required: false
+    default: ""
+  k8s-head:
+    description: "Path to head Kubernetes manifests (file or directory)."
+    required: false
+    default: ""
+  k8s-git-base:
+    description: "Git ref to diff working-tree Kubernetes manifests against (e.g. origin/main)."
+    required: false
+    default: ""
   dir:
-    description: "Directory containing .ithildin/ (optional; runs in standalone plan-only mode if omitted or absent)."
+    description: "Directory containing .ithildin/ (optional; runs standalone if omitted or absent)."
     required: false
     default: "."
+  version:
+    description: "ithildin release tag to download (e.g. v0.7.0, latest, or source to build from action repo)."
+    required: false
+    default: "latest"
   fail-on:
     description: "Fail the workflow step when decision reaches: none, warn, or block."
     required: false
@@ -20,6 +37,18 @@ inputs:
     description: "Post or update a sticky PR comment with the Markdown blast-radius report."
     required: false
     default: "true"
+  comment-behavior:
+    description: "Sticky comment mode: update (default), new, or quiet-when-safe."
+    required: false
+    default: "update"
+  annotations:
+    description: "Emit GitHub Actions workflow annotations on WARN/BLOCK findings."
+    required: false
+    default: "true"
+  sarif-file:
+    description: "Optional output path for a SARIF 2.1.0 report."
+    required: false
+    default: ""
   github-token:
     description: "GitHub token with pull-requests: write permission for posting PR comments."
     required: false
@@ -38,17 +67,72 @@ outputs:
   json-file:
     description: "Path to the generated JSON report."
     value: ${{ steps.analyze.outputs.json_file }}
+  sarif-file:
+    description: "Path to the generated SARIF report (when requested)."
+    value: ${{ steps.analyze.outputs.sarif_file }}
 
 runs:
   using: "composite"
   steps:
-    - name: Set up Go
+    - name: Install ithildin (prebuilt release with source fallback)
+      id: install
+      shell: bash
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+        REQ_VERSION: ${{ inputs.version }}
+        GH_TOKEN: ${{ inputs.github-token }}
+      run: |
+        set -euo pipefail
+        BIN="$RUNNER_TEMP/ithildin"
+        OS="$(uname -s | tr '[:upper:]' '[:lower:]')"
+        ARCH="$(uname -m)"
+        case "$ARCH" in
+          x86_64|amd64) ARCH="amd64" ;;
+          arm64|aarch64) ARCH="arm64" ;;
+        esac
+
+        DOWNLOADED="false"
+        if [ "$REQ_VERSION" != "source" ]; then
+          TAG="$REQ_VERSION"
+          if [ "$TAG" = "latest" ]; then
+            if [ -n "${GH_TOKEN:-}" ]; then
+              TAG="$(curl -fsSL -H "Authorization: Bearer ${GH_TOKEN}" "https://api.github.com/repos/eruallhigh/ithildin/releases/latest" | jq -r '.tag_name // empty' || true)"
+            else
+              TAG="$(curl -fsSL "https://api.github.com/repos/eruallhigh/ithildin/releases/latest" | jq -r '.tag_name // empty' || true)"
+            fi
+          fi
+          if [ -n "$TAG" ]; then
+            VER="${TAG#v}"
+            ARCHIVE="ithildin_${VER}_${OS}_${ARCH}.tar.gz"
+            BASE_URL="https://github.com/eruallhigh/ithildin/releases/download/${TAG}"
+            if curl -fsSL "${BASE_URL}/${ARCHIVE}" -o "$RUNNER_TEMP/${ARCHIVE}" && curl -fsSL "${BASE_URL}/checksums.txt" -o "$RUNNER_TEMP/checksums.txt"; then
+              (
+                cd "$RUNNER_TEMP"
+                EXPECTED="$(grep " ${ARCHIVE}\$" checksums.txt | awk '{print $1}')"
+                if command -v sha256sum >/dev/null 2>&1; then
+                  ACTUAL="$(sha256sum "$ARCHIVE" | awk '{print $1}')"
+                else
+                  ACTUAL="$(shasum -a 256 "$ARCHIVE" | awk '{print $1}')"
+                fi
+                test -n "$EXPECTED" && test "$EXPECTED" = "$ACTUAL"
+              )
+              tar -xzf "$RUNNER_TEMP/${ARCHIVE}" -C "$RUNNER_TEMP" ithildin
+              chmod +x "$BIN"
+              DOWNLOADED="true"
+            fi
+          fi
+        fi
+        echo "downloaded=$DOWNLOADED" >> "$GITHUB_OUTPUT"
+
+    - name: Set up Go (source fallback)
+      if: steps.install.outputs.downloaded != 'true'
       uses: actions/setup-go@v7
       with:
         go-version: "1.23"
         cache: false
 
-    - name: Build ithildin
+    - name: Build ithildin from source (fallback)
+      if: steps.install.outputs.downloaded != 'true'
       shell: bash
       env:
         ACTION_PATH: ${{ github.action_path }}
@@ -56,19 +140,52 @@ runs:
         set -euo pipefail
         (cd "$ACTION_PATH" && go build -o "$RUNNER_TEMP/ithildin" ./cmd/ithildin)
 
-    - name: Run ithildin plan-impact
+    - name: Run ithildin blast-radius analysis
       id: analyze
       shell: bash
       env:
         INPUT_DIR: ${{ inputs.dir }}
         INPUT_PLAN_FILE: ${{ inputs.plan-file }}
+        INPUT_K8S_BASE: ${{ inputs.k8s-base }}
+        INPUT_K8S_HEAD: ${{ inputs.k8s-head }}
+        INPUT_K8S_GIT_BASE: ${{ inputs.k8s-git-base }}
+        INPUT_ANNOTATIONS: ${{ inputs.annotations }}
+        INPUT_SARIF_FILE: ${{ inputs.sarif-file }}
       run: |
         set -euo pipefail
-        JSON_OUT="$RUNNER_TEMP/ithildin-plan-impact.json"
-        MD_OUT="$RUNNER_TEMP/ithildin-plan-impact.md"
+        JSON_OUT="$RUNNER_TEMP/ithildin-impact.json"
+        MD_OUT="$RUNNER_TEMP/ithildin-impact.md"
+        ANN_FLAG=""
+        if [ "$INPUT_ANNOTATIONS" = "true" ]; then
+          ANN_FLAG="--annotations"
+        fi
 
-        "$RUNNER_TEMP/ithildin" --dir "$INPUT_DIR" plan-impact "$INPUT_PLAN_FILE" --format json --fail-on none -o "$JSON_OUT"
-        "$RUNNER_TEMP/ithildin" --dir "$INPUT_DIR" plan-impact "$INPUT_PLAN_FILE" --format markdown --fail-on none -o "$MD_OUT"
+        if [ -n "$INPUT_PLAN_FILE" ]; then
+          # shellcheck disable=SC2086
+          "$RUNNER_TEMP/ithildin" --dir "$INPUT_DIR" plan-impact $INPUT_PLAN_FILE --format json --fail-on none $ANN_FLAG -o "$JSON_OUT"
+          # shellcheck disable=SC2086
+          "$RUNNER_TEMP/ithildin" --dir "$INPUT_DIR" plan-impact $INPUT_PLAN_FILE --format markdown --fail-on none -o "$MD_OUT"
+          if [ -n "$INPUT_SARIF_FILE" ]; then
+            # shellcheck disable=SC2086
+            "$RUNNER_TEMP/ithildin" --dir "$INPUT_DIR" plan-impact $INPUT_PLAN_FILE --format sarif --fail-on none -o "$INPUT_SARIF_FILE"
+          fi
+        elif [ -n "$INPUT_K8S_GIT_BASE" ]; then
+          HEAD_ARG="${INPUT_K8S_HEAD:-.}"
+          "$RUNNER_TEMP/ithildin" --dir "$INPUT_DIR" k8s-impact --git-base "$INPUT_K8S_GIT_BASE" "$HEAD_ARG" --format json --fail-on none $ANN_FLAG -o "$JSON_OUT"
+          "$RUNNER_TEMP/ithildin" --dir "$INPUT_DIR" k8s-impact --git-base "$INPUT_K8S_GIT_BASE" "$HEAD_ARG" --format markdown --fail-on none -o "$MD_OUT"
+          if [ -n "$INPUT_SARIF_FILE" ]; then
+            "$RUNNER_TEMP/ithildin" --dir "$INPUT_DIR" k8s-impact --git-base "$INPUT_K8S_GIT_BASE" "$HEAD_ARG" --format sarif --fail-on none -o "$INPUT_SARIF_FILE"
+          fi
+        elif [ -n "$INPUT_K8S_BASE" ] && [ -n "$INPUT_K8S_HEAD" ]; then
+          "$RUNNER_TEMP/ithildin" --dir "$INPUT_DIR" k8s-impact "$INPUT_K8S_BASE" "$INPUT_K8S_HEAD" --format json --fail-on none $ANN_FLAG -o "$JSON_OUT"
+          "$RUNNER_TEMP/ithildin" --dir "$INPUT_DIR" k8s-impact "$INPUT_K8S_BASE" "$INPUT_K8S_HEAD" --format markdown --fail-on none -o "$MD_OUT"
+          if [ -n "$INPUT_SARIF_FILE" ]; then
+            "$RUNNER_TEMP/ithildin" --dir "$INPUT_DIR" k8s-impact "$INPUT_K8S_BASE" "$INPUT_K8S_HEAD" --format sarif --fail-on none -o "$INPUT_SARIF_FILE"
+          fi
+        else
+          echo "::error::Provide either plan-file, k8s-git-base, or both k8s-base and k8s-head."
+          exit 1
+        fi
 
         DECISION="$(jq -r '.decision // "PASS"' "$JSON_OUT")"
         SEVERITY="$(jq -r '.overall_severity // "SAFE"' "$JSON_OUT")"
@@ -77,6 +194,7 @@ runs:
         echo "severity=$SEVERITY" >> "$GITHUB_OUTPUT"
         echo "markdown_file=$MD_OUT" >> "$GITHUB_OUTPUT"
         echo "json_file=$JSON_OUT" >> "$GITHUB_OUTPUT"
+        echo "sarif_file=$INPUT_SARIF_FILE" >> "$GITHUB_OUTPUT"
 
         cat "$MD_OUT" >> "$GITHUB_STEP_SUMMARY"
 
@@ -88,12 +206,23 @@ runs:
         REPO: ${{ github.repository }}
         PR_NUMBER: ${{ github.event.pull_request.number }}
         MD_OUT: ${{ steps.analyze.outputs.markdown_file }}
+        DECISION: ${{ steps.analyze.outputs.decision }}
+        BEHAVIOR: ${{ inputs.comment-behavior }}
       run: |
         set -euo pipefail
+        MARKER="ithildin-plan-impact"
+        if grep -q "ithildin-k8s-impact" "$MD_OUT"; then
+          MARKER="ithildin-k8s-impact"
+        fi
         EXISTING_ID="$(gh api --paginate "repos/${REPO}/issues/${PR_NUMBER}/comments" \
-          --jq '.[] | select(.body | contains("<!-- ithildin-plan-impact -->")) | .id' | head -n 1 || true)"
+          --jq ".[] | select(.body | contains(\"<!-- ${MARKER} -->\")) | .id" | head -n 1 || true)"
 
-        if [ -n "$EXISTING_ID" ]; then
+        if [ "$BEHAVIOR" = "quiet-when-safe" ] && [ "$DECISION" = "PASS" ] && [ -z "$EXISTING_ID" ]; then
+          echo "Skipping PR comment (quiet-when-safe and decision=PASS)."
+          exit 0
+        fi
+
+        if [ "$BEHAVIOR" != "new" ] && [ -n "$EXISTING_ID" ]; then
           gh api --method PATCH "repos/${REPO}/issues/comments/${EXISTING_ID}" \
             -F "body=@${MD_OUT}" >/dev/null
         else
@@ -114,13 +243,13 @@ runs:
             ;;
           warn)
             if [ "$DECISION" = "WARN" ] || [ "$DECISION" = "BLOCK" ]; then
-              echo "::error::ithildin plan-impact decision is $DECISION (fail-on: warn)"
+              echo "::error::ithildin blast-radius decision is $DECISION (fail-on: warn)"
               exit 1
             fi
             ;;
           block)
             if [ "$DECISION" = "BLOCK" ]; then
-              echo "::error::ithildin plan-impact decision is BLOCK (fail-on: block)"
+              echo "::error::ithildin blast-radius decision is BLOCK (fail-on: block)"
               exit 1
             fi
             ;;

@@ -1,0 +1,9 @@
+workflows:
+  default:
+    plan:
+      steps:
+        - init
+        - plan
+        - run: |
+            terraform show -json "$PLANFILE" > /tmp/tfplan.json
+            ithildin plan-impact /tmp/tfplan.json --format markdown --fail-on block

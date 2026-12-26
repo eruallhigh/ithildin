@@ -137,6 +137,7 @@ type Entity struct {
 	Status      EntityStatus   `yaml:"status,omitempty" json:"status,omitempty"`
 	Criticality Criticality    `yaml:"criticality,omitempty" json:"criticality,omitempty"`
 	Collector   string         `yaml:"collector,omitempty" json:"collector,omitempty"`
+	Aliases     []string       `yaml:"aliases,omitempty" json:"aliases,omitempty"`
 	Tags        []string       `yaml:"tags,omitempty" json:"tags,omitempty"`
 	Addresses   []string       `yaml:"addresses,omitempty" json:"addresses,omitempty"`
 	Attributes  map[string]any `yaml:"attributes,omitempty" json:"attributes,omitempty"`
@@ -330,6 +331,7 @@ type ImpactItem struct {
 	Severity    ImpactSeverity `json:"severity"` // DEGRADED | OUTAGE
 	Reason      string         `json:"reason"`
 	Depth       int            `json:"depth"`
+	CauseID     string         `json:"cause_id,omitempty"`
 }
 
 // QuorumEffect captures how a cluster's voting/quorum margin changes under failure.

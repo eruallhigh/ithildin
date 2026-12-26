@@ -326,3 +326,19 @@ func TestCLI_InitAuto(t *testing.T) {
 		t.Fatalf("drift after init --auto expected clean (0), got code=%d out=%q err=%q", code, out.String(), errBuf.String())
 	}
 }
+
+func TestCLI_K8sImpactStdin(t *testing.T) {
+	emptyDir := t.TempDir()
+	basePath := filepath.Join("..", "..", "examples", "outage-benchmarks", "08-k8s-broken-service-selector", "base.yaml")
+	headBytes, err := os.ReadFile(filepath.Join("..", "..", "examples", "outage-benchmarks", "08-k8s-broken-service-selector", "head.yaml"))
+	if err != nil {
+		t.Fatalf("read head: %v", err)
+	}
+	var out, errBuf bytes.Buffer
+	if code := Run([]string{"--dir", emptyDir, "k8s-impact", basePath, "-", "--format", "sarif", "--fail-on", "none"}, strings.NewReader(string(headBytes)), &out, &errBuf); code != 0 {
+		t.Fatalf("k8s-impact stdin failed: code=%d err=%s", code, errBuf.String())
+	}
+	if !strings.Contains(out.String(), `"physicalLocation"`) || !strings.Contains(out.String(), `"artifactLocation"`) {
+		t.Fatalf("expected SARIF with physicalLocation, got:\n%s", out.String())
+	}
+}

@@ -14,6 +14,7 @@ import (
 	"github.com/eruallhigh/ithildin/internal/exporter"
 	"github.com/eruallhigh/ithildin/internal/graph"
 	"github.com/eruallhigh/ithildin/internal/hook"
+	"github.com/eruallhigh/ithildin/internal/k8simpact"
 	"github.com/eruallhigh/ithildin/internal/loader"
 	"github.com/eruallhigh/ithildin/internal/mcp"
 	"github.com/eruallhigh/ithildin/internal/model"
@@ -167,6 +168,7 @@ func Run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		fs.SetOutput(stderr)
 		colName := fs.String("collector", "", "run only a single named collector")
 		noLocalPlugins := fs.Bool("no-local-plugins", os.Getenv("ITHILDIN_NO_LOCAL_PLUGINS") == "1", "refuse to execute plugins inside .ithildin/plugins/")
+		deterministic := fs.Bool("deterministic", false, "use stable collected_at timestamps to avoid noisy git diffs")
 		if err := fs.Parse(hoistFlags(fs, cmdArgs)); err != nil {
 			return 1
 		}
@@ -209,6 +211,20 @@ func Run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 				} else if enabled[existing.Collector] {
 					state.Fragments = append(state.Fragments, existing)
 				}
+			}
+		}
+		if *deterministic {
+			const fixedTS = "1970-01-01T00:00:00Z"
+			state.CollectedAt = fixedTS
+			for i := range state.Fragments {
+				state.Fragments[i].CollectedAt = fixedTS
+			}
+		}
+		if *deterministic {
+			const fixedTS = "1970-01-01T00:00:00Z"
+			state.CollectedAt = fixedTS
+			for i := range state.Fragments {
+				state.Fragments[i].CollectedAt = fixedTS
 			}
 		}
 		if err := loader.SaveObserved(proj.MetaDir, state); err != nil {
@@ -333,6 +349,9 @@ func Run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		}
 		if len(view.Entity.Tags) > 0 {
 			fmt.Fprintf(stdout, "Tags: %s\n", strings.Join(view.Entity.Tags, ", "))
+		}
+		if len(view.Entity.Aliases) > 0 {
+			fmt.Fprintf(stdout, "Aliases: %s\n", strings.Join(view.Entity.Aliases, ", "))
 		}
 		if view.Entity.Quorum != nil {
 			fmt.Fprintf(stdout, "Quorum: %d/%d", view.Entity.Quorum.Required, view.Entity.Quorum.Total)
@@ -620,29 +639,37 @@ func Run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	case "plan-impact":
 		fs := flag.NewFlagSet("plan-impact", flag.ContinueOnError)
 		fs.SetOutput(stderr)
-		format := fs.String("format", "text", "output format: text, markdown, json")
+		format := fs.String("format", "text", "output format: text, markdown, json, sarif")
 		asJSON := fs.Bool("json", false, "output JSON (shorthand for --format json)")
 		failOn := fs.String("fail-on", "block", "exit 3 when decision reaches: none, warn, block")
 		strict := fs.Bool("strict", false, "fail on WARN as well as BLOCK (shorthand for --fail-on warn)")
+		annotations := fs.Bool("annotations", false, "emit GitHub Actions workflow annotations on stderr")
 		outPath := fs.String("o", "", "optional output file path (default stdout)")
 		if err := fs.Parse(hoistFlags(fs, cmdArgs)); err != nil {
 			return 1
 		}
 		if fs.NArg() < 1 {
-			fmt.Fprintf(stderr, "usage: ithildin plan-impact <tfplan.json|-> [--format text|markdown|json] [--fail-on none|warn|block] [-o file]\n")
+			fmt.Fprintf(stderr, "usage: ithildin plan-impact <tfplan1.json|-> [tfplan2.json ...] [--format text|markdown|json|sarif] [--annotations] [--fail-on none|warn|block] [-o file]\n")
 			return 1
 		}
-		planPath := fs.Arg(0)
-		var rawPlan []byte
-		var readErr error
-		if planPath == "-" {
-			rawPlan, readErr = io.ReadAll(stdin)
-		} else {
-			rawPlan, readErr = os.ReadFile(planPath)
-		}
-		if readErr != nil {
-			fmt.Fprintf(stderr, "error: read plan %s: %v\n", planPath, readErr)
-			return 1
+		var rawPlans [][]byte
+		firstPlan := ""
+		for _, planPath := range fs.Args() {
+			if firstPlan == "" && planPath != "-" {
+				firstPlan = planPath
+			}
+			var rawPlan []byte
+			var readErr error
+			if planPath == "-" {
+				rawPlan, readErr = io.ReadAll(stdin)
+			} else {
+				rawPlan, readErr = os.ReadFile(planPath)
+			}
+			if readErr != nil {
+				fmt.Fprintf(stderr, "error: read plan %s: %v\n", planPath, readErr)
+				return 1
+			}
+			rawPlans = append(rawPlans, rawPlan)
 		}
 
 		var baseGraph *graph.MergedGraph
@@ -654,51 +681,97 @@ func Run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 			return 1
 		}
 
-		rep, err := planimpact.AnalyzeTerraformPlan(baseGraph, rawPlan)
+		rep, err := planimpact.AnalyzeTerraformPlansWithSource(baseGraph, rawPlans, dir, firstPlan)
 		if err != nil {
 			fmt.Fprintf(stderr, "error: %v\n", err)
 			return 1
 		}
+		return emitImpactReport(rep, *format, *asJSON, *failOn, *strict, *annotations, *outPath, stdout, stderr)
 
-		effectiveFormat := strings.ToLower(strings.TrimSpace(*format))
-		if *asJSON {
-			effectiveFormat = "json"
+	case "k8s-impact":
+		fs := flag.NewFlagSet("k8s-impact", flag.ContinueOnError)
+		fs.SetOutput(stderr)
+		gitBase := fs.String("git-base", "", "compare manifests at git ref against working tree or '-' stdin")
+		format := fs.String("format", "text", "output format: text, markdown, json, sarif")
+		asJSON := fs.Bool("json", false, "output JSON (shorthand for --format json)")
+		failOn := fs.String("fail-on", "block", "exit 3 when decision reaches: none, warn, block")
+		strict := fs.Bool("strict", false, "fail on WARN as well as BLOCK (shorthand for --fail-on warn)")
+		annotations := fs.Bool("annotations", false, "emit GitHub Actions workflow annotations on stderr")
+		outPath := fs.String("o", "", "optional output file path (default stdout)")
+		if err := fs.Parse(hoistFlags(fs, cmdArgs)); err != nil {
+			return 1
 		}
-		var rendered string
-		switch effectiveFormat {
-		case "text", "":
-			rendered = planimpact.FormatText(rep)
-		case "markdown", "md":
-			rendered = planimpact.FormatMarkdown(rep)
-		case "json":
-			raw, err := json.MarshalIndent(rep, "", "  ")
+		parseArg := func(p string) (*k8simpact.ManifestSet, error) {
+			if p == "-" {
+				raw, err := io.ReadAll(stdin)
+				if err != nil {
+					return nil, err
+				}
+				return k8simpact.ParseManifestBytes("stdin.yaml", raw)
+			}
+			return k8simpact.ParseManifestPath(p)
+		}
+		var baseSet, headSet *k8simpact.ManifestSet
+		var err error
+		if *gitBase != "" {
+			headPath := "."
+			if fs.NArg() >= 1 {
+				headPath = fs.Arg(0)
+			}
+			subPath := headPath
+			if headPath == "-" {
+				subPath = "."
+			}
+			baseSet, err = k8simpact.ParseManifestGitRef(dir, *gitBase, subPath)
 			if err != nil {
 				fmt.Fprintf(stderr, "error: %v\n", err)
 				return 1
 			}
-			rendered = string(raw) + "\n"
-		default:
-			fmt.Fprintf(stderr, "error: unsupported format %q (expected text, markdown, or json)\n", effectiveFormat)
-			return 1
-		}
-
-		if *outPath != "" && *outPath != "-" {
-			if err := os.WriteFile(*outPath, []byte(rendered), 0o644); err != nil {
-				fmt.Fprintf(stderr, "error: write %s: %v\n", *outPath, err)
+			if headPath == "-" {
+				headSet, err = parseArg("-")
+			} else {
+				fullHead := headPath
+				if !strings.HasPrefix(headPath, "/") && dir != "." {
+					fullHead = dir + "/" + headPath
+				}
+				headSet, err = k8simpact.ParseManifestPath(fullHead)
+			}
+			if err != nil {
+				fmt.Fprintf(stderr, "error: %v\n", err)
 				return 1
 			}
 		} else {
-			_, _ = io.WriteString(stdout, rendered)
+			if fs.NArg() < 2 {
+				fmt.Fprintf(stderr, "usage: ithildin k8s-impact (<base-path|-> <head-path|-> | --git-base <ref> [path|-]) [--format text|markdown|json|sarif] [--annotations] [--fail-on none|warn|block] [-o file]\n")
+				return 1
+			}
+			baseSet, err = parseArg(fs.Arg(0))
+			if err != nil {
+				fmt.Fprintf(stderr, "error: %v\n", err)
+				return 1
+			}
+			headSet, err = parseArg(fs.Arg(1))
+			if err != nil {
+				fmt.Fprintf(stderr, "error: %v\n", err)
+				return 1
+			}
 		}
 
-		effectiveFailOn := *failOn
-		if *strict {
-			effectiveFailOn = "warn"
+		var baseGraph *graph.MergedGraph
+		_, g, loadErr := loadAndReconcile(dir, !explicitDir)
+		if loadErr == nil {
+			baseGraph = g
+		} else if !strings.Contains(loadErr.Error(), "no "+loader.DirName+" directory found") {
+			fmt.Fprintf(stderr, "error: %v\n", loadErr)
+			return 1
 		}
-		if planimpact.ShouldFail(rep, effectiveFailOn) {
-			return 3
+
+		rep, err := k8simpact.AnalyzeManifestDiffInDir(baseGraph, baseSet, headSet, dir)
+		if err != nil {
+			fmt.Fprintf(stderr, "error: %v\n", err)
+			return 1
 		}
-		return 0
+		return emitImpactReport(rep, *format, *asJSON, *failOn, *strict, *annotations, *outPath, stdout, stderr)
 
 	case "hook":
 		if len(cmdArgs) == 0 || cmdArgs[0] != "pre-tool-use" {
@@ -774,7 +847,7 @@ func Run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		srv := mcp.NewServerWithLoader(Version, func() (*graph.MergedGraph, error) {
 			_, g, err := loadAndReconcile(dir, !explicitDir)
 			return g, err
-		})
+		}).WithRootDir(dir)
 		if err := srv.Serve(stdin, stdout); err != nil {
 			fmt.Fprintf(stderr, "mcp error: %v\n", err)
 			return 1
@@ -843,17 +916,76 @@ func writeJSON(w io.Writer, v any) int {
 	return 0
 }
 
+func emitImpactReport(rep *planimpact.Report, format string, asJSON bool, failOn string, strict bool, annotations bool, outPath string, stdout, stderr io.Writer) int {
+	effectiveFormat := strings.ToLower(strings.TrimSpace(format))
+	if asJSON {
+		effectiveFormat = "json"
+	}
+	var rendered string
+	switch effectiveFormat {
+	case "text", "":
+		rendered = planimpact.FormatText(rep)
+	case "markdown", "md":
+		rendered = planimpact.FormatMarkdown(rep)
+	case "json":
+		raw, err := json.MarshalIndent(rep, "", "  ")
+		if err != nil {
+			fmt.Fprintf(stderr, "error: %v\n", err)
+			return 1
+		}
+		rendered = string(raw) + "\n"
+	case "sarif":
+		raw, err := planimpact.FormatSARIF(rep)
+		if err != nil {
+			fmt.Fprintf(stderr, "error: %v\n", err)
+			return 1
+		}
+		rendered = string(raw)
+	default:
+		fmt.Fprintf(stderr, "error: unsupported format %q (expected text, markdown, json, or sarif)\n", effectiveFormat)
+		return 1
+	}
+
+	if outPath != "" && outPath != "-" {
+		if err := os.WriteFile(outPath, []byte(rendered), 0o644); err != nil {
+			fmt.Fprintf(stderr, "error: write %s: %v\n", outPath, err)
+			return 1
+		}
+	} else {
+		_, _ = io.WriteString(stdout, rendered)
+	}
+
+	if annotations {
+		if ann := planimpact.FormatGitHubAnnotations(rep); ann != "" {
+			_, _ = io.WriteString(stderr, ann)
+		}
+	}
+
+	effectiveFailOn := failOn
+	if strict {
+		effectiveFailOn = "warn"
+	}
+	if planimpact.ShouldFail(rep, effectiveFailOn) {
+		return 3
+	}
+	return 0
+}
+
 func printUsage(w io.Writer) {
-	fmt.Fprint(w, `ithildin — cross-layer topology, drift, blast-radius & guardrail engine
+	fmt.Fprint(w, `ithildin — operational blast-radius, drift & guardrails for Terraform, OpenTofu & Kubernetes PRs
 
 Usage:
   ithildin [--dir <path>] <command> [args]
 
 Commands:
+  plan-impact <tfplan.json|-> [tfplan2.json ...] [--format text|markdown|json|sarif] [--annotations] [--fail-on none|warn|block] [-o file]
+                                       Analyze blast radius of Terraform/OpenTofu JSON plan(s) (exit 3 on fail)
+  k8s-impact (<base> <head> | --git-base <ref> [path]) [--format text|markdown|json|sarif] [--annotations] [--fail-on none|warn|block] [-o file]
+                                       Analyze blast radius of Kubernetes/Helm/Kustomize manifest diffs (exit 3 on fail)
   init [--name <name>] [--auto] [--from-observed]  Scaffold .ithildin/ (--auto detects, discovers & adopts)
   adopt [-o file] [--force]            Generate starter intent YAML from observed.json
   validate                             Validate intent YAML & secret hygiene
-  discover [--collector <name>] [--no-local-plugins]  Run collectors -> .ithildin/state/observed.json
+  discover [--collector <name>] [--no-local-plugins] [--deterministic]  Run collectors -> .ithildin/state/observed.json
   summary [--json]                     Compact overview of topology, drift & SPOFs
   query [search] [--kind/--layer/--tag] Search entities
   show <entity-id> [--depth N] [--direction both|out|in]  Inspect entity, neighbors, attrs & runbooks
@@ -862,8 +994,6 @@ Commands:
   spofs [--all] [--json]               Rank single points of failure (--all includes HA/leaf routes)
   drift [--json]                       Show declared vs observed drift (exit 2 on drift)
   preflight <action> <entity-id>       Evaluate guardrails before a change (exit 3 on block)
-  plan-impact <tfplan.json|-> [--format text|markdown|json] [--fail-on none|warn|block] [-o file]
-                                       Analyze blast radius of a Terraform/OpenTofu JSON plan (exit 3 on fail)
   hook pre-tool-use [--strict] [--command CMD]  Enforce guardrails on agent shell calls (exit 2 on block)
   export <likec4|mermaid|markdown|html|agent-guide|json> [-o file]
   publish [--no-hooks]                 Run configured publishers in .ithildin/config.yaml

@@ -55,6 +55,7 @@ func ValidateIntentWithObserved(doc *IntentDocument, obs *ObservedState) []Valid
 	}
 
 	entityIDs := make(map[string]string, len(doc.Entities))
+	aliasOwner := make(map[string]string)
 	for _, ent := range doc.Entities {
 		subject := fmt.Sprintf("entity %q", ent.ID)
 		if ent.ID == "" {
@@ -72,6 +73,26 @@ func ValidateIntentWithObserved(doc *IntentDocument, obs *ObservedState) []Valid
 			})
 		} else {
 			entityIDs[ent.ID] = ent.SourceFile
+		}
+
+		for _, alias := range ent.Aliases {
+			if alias == "" {
+				errs = append(errs, ValidationError{File: ent.SourceFile, Subject: subject, Message: "alias cannot be empty"})
+				continue
+			}
+			if !idPattern.MatchString(alias) {
+				errs = append(errs, ValidationError{File: ent.SourceFile, Subject: subject, Message: fmt.Sprintf("alias %q must match ^[a-z0-9][a-z0-9._:/-]*$", alias)})
+				continue
+			}
+			if alias == ent.ID {
+				errs = append(errs, ValidationError{File: ent.SourceFile, Subject: subject, Message: fmt.Sprintf("alias %q duplicates entity's own id", alias)})
+				continue
+			}
+			if prev, dup := aliasOwner[alias]; dup {
+				errs = append(errs, ValidationError{File: ent.SourceFile, Subject: subject, Message: fmt.Sprintf("duplicate alias %q (previously claimed by %q)", alias, prev)})
+				continue
+			}
+			aliasOwner[alias] = ent.ID
 		}
 
 		if !ent.Kind.IsValid() {
@@ -95,6 +116,19 @@ func ValidateIntentWithObserved(doc *IntentDocument, obs *ObservedState) []Valid
 			}
 		}
 		errs = append(errs, scanSecrets(ent.SourceFile, subject, ent.Attributes)...)
+	}
+
+	// Check alias collisions against declared entity IDs, then register valid aliases
+	// so declared edges referencing an alias validate cleanly.
+	for alias, owner := range aliasOwner {
+		if _, collides := entityIDs[alias]; collides {
+			errs = append(errs, ValidationError{
+				Subject: fmt.Sprintf("entity %q", owner),
+				Message: fmt.Sprintf("alias %q conflicts with declared entity id %q", alias, alias),
+			})
+			continue
+		}
+		entityIDs[alias] = owner
 	}
 
 	runbookIDs := make(map[string]string, len(doc.Runbooks))

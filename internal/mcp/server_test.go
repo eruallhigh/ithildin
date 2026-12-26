@@ -50,6 +50,7 @@ func TestMCPServer_ParityAndAllTools(t *testing.T) {
 		`{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"unknown_tool","arguments":{}}}`,
 		`{"jsonrpc":"2.0","id":12,"method":"resources/read","params":{"uri":"ithildin://summary"}}`,
 		`{"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"ithildin_plan_impact","arguments":{"plan_json":"{\"format_version\":\"1.2\",\"resource_changes\":[]}"}}}`,
+		`{"jsonrpc":"2.0","id":14,"method":"tools/call","params":{"name":"ithildin_k8s_impact","arguments":{"base_yaml":"apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: cfg\n","head_yaml":""}}}`,
 	}
 
 	var out bytes.Buffer
@@ -58,8 +59,8 @@ func TestMCPServer_ParityAndAllTools(t *testing.T) {
 	}
 
 	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
-	if len(lines) != 13 {
-		t.Fatalf("expected 13 responses (notification skipped), got %d:\n%s", len(lines), out.String())
+	if len(lines) != 14 {
+		t.Fatalf("expected 14 responses (notification skipped), got %d:\n%s", len(lines), out.String())
 	}
 
 	// Verify tool parity in tools/list response (index 1).
@@ -183,5 +184,18 @@ func TestMCPServer_SPOFsIncludeAll(t *testing.T) {
 	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
 	if !strings.Contains(lines[0], `\"count\": 0`) || !strings.Contains(lines[1], `\"count\": 1`) {
 		t.Fatalf("expected default SPOFs=0 and include_all SPOFs=1, got:\n%s", out.String())
+	}
+}
+
+func TestMCPServer_PlanImpactMultiPaths(t *testing.T) {
+	g := graph.Reconcile(&model.IntentDocument{APIVersion: model.SchemaVersion}, nil)
+	srv := NewServer("0.1.0-test", g).WithRootDir("../../examples/outage-benchmarks/07-multi-state-redis-delete")
+	req := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"ithildin_plan_impact","arguments":{"plan_paths":["data-tfplan.json","app-tfplan.json"]}}}` + "\n"
+	var out bytes.Buffer
+	if err := srv.Serve(strings.NewReader(req), &out); err != nil {
+		t.Fatalf("Serve failed: %v", err)
+	}
+	if !strings.Contains(out.String(), `"isError":false`) || !strings.Contains(out.String(), `total_outages\": 1`) {
+		t.Fatalf("expected multi-plan MCP call to detect 1 cross-state outage, got:\n%s", out.String())
 	}
 }

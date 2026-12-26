@@ -1,0 +1,7 @@
+version: "1"
+stacks:
+  prod:
+    hooks:
+      after_plan:
+        - "terraform show -json spacelift.plan > /tmp/tfplan.json"
+        - "ithildin plan-impact /tmp/tfplan.json --format markdown --fail-on block"

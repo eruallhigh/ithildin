@@ -1,0 +1,15 @@
+ithildin_plan_impact:
+  stage: test
+  image: golang:1.23-alpine
+  before_script:
+    - apk add --no-cache curl jq
+    - curl -fsSL https://raw.githubusercontent.com/eruallhigh/ithildin/main/scripts/install.sh | sh
+  script:
+    - ithildin plan-impact infra/tfplan.json --format markdown --fail-on none -o ithildin-report.md
+    - ithildin plan-impact infra/tfplan.json --format text --annotations --fail-on block
+  artifacts:
+    when: always
+    paths:
+      - ithildin-report.md
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"

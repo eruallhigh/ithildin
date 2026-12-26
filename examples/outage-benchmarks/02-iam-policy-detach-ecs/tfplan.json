@@ -1,0 +1,18 @@
+{
+  "format_version": "1.2",
+  "prior_state": {
+    "values": {
+      "root_module": {
+        "resources": [
+          {"address": "aws_iam_role.ecs_task", "mode": "managed", "type": "aws_iam_role", "name": "ecs_task", "values": {"id": "ecs-task-role"}},
+          {"address": "aws_iam_role_policy_attachment.secrets", "mode": "managed", "type": "aws_iam_role_policy_attachment", "name": "secrets", "values": {"id": "attach-1"}, "depends_on": ["aws_iam_role.ecs_task"]},
+          {"address": "aws_ecs_service.payments", "mode": "managed", "type": "aws_ecs_service", "name": "payments", "values": {"id": "svc-pay", "name": "payments-api"}, "depends_on": ["aws_iam_role.ecs_task"]},
+          {"address": "aws_route53_record.payments", "mode": "managed", "type": "aws_route53_record", "name": "payments", "values": {"id": "r-pay", "fqdn": "payments.acme.internal"}, "depends_on": ["aws_ecs_service.payments"]}
+        ]
+      }
+    }
+  },
+  "resource_changes": [
+    {"address": "aws_iam_role_policy_attachment.secrets", "mode": "managed", "type": "aws_iam_role_policy_attachment", "name": "secrets", "change": {"actions": ["delete"]}}
+  ]
+}
