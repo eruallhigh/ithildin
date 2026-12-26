@@ -43,7 +43,13 @@ case "$ARCH" in
 esac
 
 if [ "$VERSION" = "latest" ]; then
-  TAG="$(curl -fsSL "https://api.github.com/repos/${REPO}/releases/latest" | sed -n 's/.*"tag_name": *"\([^"]*\)".*/\1/p' | head -n 1)"
+  TAG="$(curl -fsSL "https://api.github.com/repos/${REPO}/releases/latest" 2>/dev/null | sed -n 's/.*"tag_name": *"\([^"]*\)".*/\1/p' | head -n 1 || true)"
+  if [ -z "$TAG" ]; then
+    EFFECTIVE_URL="$(curl -fsSL -o /dev/null -w '%{url_effective}' "https://github.com/${REPO}/releases/latest" || true)"
+    case "$EFFECTIVE_URL" in
+      */tag/v*) TAG="${EFFECTIVE_URL##*/}" ;;
+    esac
+  fi
   if [ -z "$TAG" ]; then
     echo "error: could not resolve latest release tag for ${REPO}" >&2
     exit 1
@@ -82,5 +88,6 @@ curl -fsSL "${BASE_URL}/checksums.txt" -o "${TMP_DIR}/checksums.txt"
 )
 
 tar -xzf "${TMP_DIR}/${ARCHIVE}" -C "$TMP_DIR" ithildin
+mkdir -p "${INSTALL_DIR}"
 install -m 0755 "${TMP_DIR}/ithildin" "${INSTALL_DIR}/ithildin"
 echo "Installed ithildin ${TAG} to ${INSTALL_DIR}/ithildin"

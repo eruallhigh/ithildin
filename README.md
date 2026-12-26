@@ -1,5 +1,10 @@
 # ithildin
 
+[![CI](https://github.com/eruallhigh/ithildin/actions/workflows/ci.yml/badge.svg)](https://github.com/eruallhigh/ithildin/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/eruallhigh/ithildin)](https://github.com/eruallhigh/ithildin/releases/latest)
+[![Go Reference](https://pkg.go.dev/badge/github.com/eruallhigh/ithildin.svg)](https://pkg.go.dev/github.com/eruallhigh/ithildin)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+
 > **Operational blast-radius analysis and guardrails for Terraform, OpenTofu, and Kubernetes PRs — zero daemon, single binary.**
 
 **Live interactive topology demo:** [eruallhigh.github.io/ithildin](https://eruallhigh.github.io/ithildin/)
@@ -23,7 +28,7 @@ Think of **ithildin** as **Infracost for operational downtime**:
 | **Decision** | **BLOCK** |
 | **Overall Severity** | `CRITICAL` |
 | **Planned Changes** | 0 create, 0 update, 1 replace, 0 delete |
-| **Blast Radius** | **3** outage(s) (2 critical), **0** degraded |
+| **Blast Radius** | **3** outage(s) (1 critical), **0** degraded |
 | **Topology Mode** | `plan-only` (1 analyzed, 0 unmapped) |
 ```
 
@@ -57,8 +62,8 @@ curl -fsSL https://raw.githubusercontent.com/eruallhigh/ithildin/main/scripts/in
 # Homebrew (macOS & Linux)
 brew install --cask eruallhigh/tap/ithildin
 
-# aqua / mise
-mise use aqua:eruallhigh/ithildin
+# mise (via GitHub Releases; native aqua manifest in packaging/aqua/registry.yaml)
+mise use github:eruallhigh/ithildin
 
 # Or with Go
 go install github.com/eruallhigh/ithildin/cmd/ithildin@latest

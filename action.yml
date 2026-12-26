@@ -26,7 +26,7 @@ inputs:
     required: false
     default: "."
   version:
-    description: "ithildin release tag to download (e.g. v0.7.0, latest, or source to build from action repo)."
+    description: "ithildin release tag to download (e.g. v1.0.2, latest, or source to build from action repo)."
     required: false
     default: "latest"
   fail-on:
@@ -96,9 +96,15 @@ runs:
           TAG="$REQ_VERSION"
           if [ "$TAG" = "latest" ]; then
             if [ -n "${GH_TOKEN:-}" ]; then
-              TAG="$(curl -fsSL -H "Authorization: Bearer ${GH_TOKEN}" "https://api.github.com/repos/eruallhigh/ithildin/releases/latest" | jq -r '.tag_name // empty' || true)"
+              TAG="$(curl -fsSL -H "Authorization: Bearer ${GH_TOKEN}" "https://api.github.com/repos/eruallhigh/ithildin/releases/latest" 2>/dev/null | jq -r '.tag_name // empty' || true)"
             else
-              TAG="$(curl -fsSL "https://api.github.com/repos/eruallhigh/ithildin/releases/latest" | jq -r '.tag_name // empty' || true)"
+              TAG="$(curl -fsSL "https://api.github.com/repos/eruallhigh/ithildin/releases/latest" 2>/dev/null | jq -r '.tag_name // empty' || true)"
+            fi
+            if [ -z "$TAG" ]; then
+              EFFECTIVE_URL="$(curl -fsSL -o /dev/null -w '%{url_effective}' "https://github.com/eruallhigh/ithildin/releases/latest" || true)"
+              case "$EFFECTIVE_URL" in
+                */tag/v*) TAG="${EFFECTIVE_URL##*/}" ;;
+              esac
             fi
           fi
           if [ -n "$TAG" ]; then
@@ -237,7 +243,8 @@ runs:
         FAIL_ON: ${{ inputs.fail-on }}
       run: |
         set -euo pipefail
-        case "${FAIL_ON,,}" in
+        FAIL_ON_LC="$(printf '%s' "$FAIL_ON" | tr '[:upper:]' '[:lower:]')"
+        case "$FAIL_ON_LC" in
           none|"")
             exit 0
             ;;

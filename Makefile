@@ -1,5 +1,5 @@
 BINARY := bin/ithildin
-VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo 1.0.0-dev)
+VERSION ?= $(shell git describe --tags --match "v*.*.*" --always --dirty 2>/dev/null || echo 1.0.0-dev)
 LDFLAGS := -ldflags "-s -w -X github.com/eruallhigh/ithildin/internal/cli.Version=$(VERSION)"
 
 .PHONY: all build test vet install clean
