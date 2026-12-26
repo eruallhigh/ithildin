@@ -2,6 +2,8 @@
 
 > **Operational blast-radius analysis and guardrails for Terraform, OpenTofu, and Kubernetes PRs — zero daemon, single binary.**
 
+**Live interactive topology demo:** [eruallhigh.github.io/ithildin](https://eruallhigh.github.io/ithildin/)
+
 Think of **ithildin** as **Infracost for operational downtime**:
 
 - **Checkov / Trivy / tfsec** answer: *"Is this change insecure?"*
@@ -51,6 +53,12 @@ flowchart LR
 ```bash
 # Prebuilt binary (Linux/macOS amd64/arm64, SHA-256 verified)
 curl -fsSL https://raw.githubusercontent.com/eruallhigh/ithildin/main/scripts/install.sh | sh
+
+# Homebrew (macOS & Linux)
+brew install --cask eruallhigh/tap/ithildin
+
+# aqua / mise
+mise use aqua:eruallhigh/ithildin
 
 # Or with Go
 go install github.com/eruallhigh/ithildin/cmd/ithildin@latest

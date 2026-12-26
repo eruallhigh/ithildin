@@ -1,0 +1,50 @@
+name: Bug Report
+description: Report a bug, false positive, or missed outage in ithildin
+title: "[bug]: "
+labels: ["bug"]
+body:
+  - type: dropdown
+    id: command
+    attributes:
+      label: Command / Surface
+      options:
+        - plan-impact (Terraform / OpenTofu)
+        - k8s-impact (Kubernetes / GitOps)
+        - GitHub Action (action.yml)
+        - Graph / discovery / export
+        - MCP server
+        - hook pre-tool-use
+        - Install / packaging
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: ithildin version
+      description: Output of `ithildin version`
+      placeholder: "ithildin 1.0.1"
+    validations:
+      required: true
+
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Describe the bug, false positive, or missed blast-radius cascade.
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: What did you expect?
+    validations:
+      required: true
+
+  - type: textarea
+    id: repro
+    attributes:
+      label: Minimal reproduction (sanitized)
+      description: Paste a sanitized `tfplan.json` snippet, K8s manifest diff, or CLI command. Never include real secrets.
+      render: text
